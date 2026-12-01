@@ -8,14 +8,21 @@
 #include <mpi.h>
 
 namespace edge_run {
-enum Mode { Root, Solo, Endpoint, Random, Plain, Full, Residual, Reuse, Auto };
+enum Mode { Root, Solo, Endpoint, Random, Plain, Full, Residual, Reuse, Balanced, Auto };
 static const char *const mode_names[] = {"root", "edge",     "endpoint", "random", "plain",
-                                         "full", "residual", "reuse",    "auto"};
+                                         "full", "residual", "reuse",    "balanced", "auto"};
 static Mode mode = Auto;
 static bool auto_root = false;
 static int batch = 4096;
 static bool stats = false;
 static bool footprints = false;
+static bool global_footprint = true;
+static unsigned long long rank_max_task_triples = 0;
+#ifdef PSPARQL_MATCHED_SHUFFLE
+static bool shuffle_groups = true;
+#else
+static bool shuffle_groups = false;
+#endif
 enum Metric {
   Seeds,
   Groups,
@@ -61,11 +68,17 @@ inline void report(int rank) {
   for (int i = 0; i < Metrics; ++i)
     src[i] = totals[i].load();
   MPI_Reduce(src, sum, Metrics, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+  unsigned long long max_task_triples = 0;
+  if (footprints)
+    MPI_Reduce(&rank_max_task_triples, &max_task_triples, 1, MPI_UNSIGNED_LONG_LONG,
+               MPI_MAX, 0, MPI_COMM_WORLD);
   if (rank == 0) {
     printf("PSPARQL_METRICS mode=%s selected=%s", auto_root ? "auto" : mode_names[mode],
            mode == Auto ? "reuse" : mode_names[mode]);
     for (int i = 0; i < Metrics; ++i)
       printf(" %s=%llu", names[i], sum[i]);
+    if (footprints)
+      printf(" max_task_triples=%llu global_footprint=%d", max_task_triples, global_footprint);
     puts("");
   }
 }

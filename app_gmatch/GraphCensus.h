@@ -25,6 +25,9 @@ inline void accumulate(const Footprint &group) {
   add(VertexCopies, group.vertices.size());
   add(TripleCopies, group.triples.size());
   lock_guard<mutex> lock(footprint_lock);
+  rank_max_task_triples = std::max(rank_max_task_triples,
+                                   static_cast<unsigned long long>(group.triples.size()));
+  if (!global_footprint) return;
   rank_footprint.vertices.insert(group.vertices.begin(), group.vertices.end());
   rank_footprint.triples.insert(group.triples.begin(), group.triples.end());
 }
@@ -43,7 +46,7 @@ inline void record(const GMatchSubgraph &g) {
 // Distribute the distinct-union calculation itself. Diagnostic traffic never
 // enters the query byte counters or Task Time.
 inline void finish_footprints() {
-  if (!footprints)
+  if (!footprints || !global_footprint)
     return;
   Packets vertices(_num_workers), triples(_num_workers);
   for (int id : rank_footprint.vertices)

@@ -1,2 +1,30 @@
+# Local builds and site-specific launcher
 /app_gmatch/run
+/app_gmatch/run-backup
+/app_gmatch/run_psparql.sh
+/app_gmatch/.run-update.*
+/.psparql-backup.*/
 /data_proc/data_proc
+
+# MPI outputs, debug dumps and local scratch files
+report/
+buffered_tasks/
+psparql-ablation-*/
+/psparql-results/
+/app_gmatch/partition[0-9]*.txt
+/app_gmatch/1
+*.log
+*.o
+*.swp
+*.swo
+__pycache__/
+.pytest_cache/
+*.py[cod]
+
+# Research inputs and local experiment material
+/ref-paper/
+/scratch/
+/benchmarks/results/
+/benchmarks/query_profiles.tsv
+/benchmarks/register_query_profiles.py
+/tests/test_cluster_ablation.py

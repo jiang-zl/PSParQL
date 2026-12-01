@@ -2,9 +2,7 @@
 #define PSPARQL_EDGE_ROUTING_H
 
 #include "EdgeFootprint.h"
-#ifdef PSPARQL_MATCHED_SHUFFLE
 #include "MatchedShuffle.h"
-#endif
 #include <climits>
 #include <memory>
 
@@ -102,6 +100,46 @@ class EdgeRouter {
     return seeds;
   }
 
+  // Number the qualified pairs by window, source rank, then local order.
+  // A whole batch has one owner; a partial batch continues in the next window.
+  template <class Emit>
+  void route_balanced_window(const vector<Seed> &seeds,
+                             const map<EndpointKey, vector<Word>> &descriptions,
+                             Word &next_index, vector<int> &tail, Emit &emit) {
+    vector<Word> eligible;
+    for (const Seed &s : seeds) {
+      if (!descriptions.at({0, s.first}).front()) continue;
+      if (p.arity == 2 && !descriptions.at({1, s.second}).front()) continue;
+      eligible.push_back(pack_ids(s.first, s.second));
+    }
+    const Word local_size = eligible.size();
+    vector<Word> counts(_num_workers);
+    MPI_Allgather(&local_size, 1, MPI_UNSIGNED_LONG_LONG, counts.data(), 1,
+                  MPI_UNSIGNED_LONG_LONG, MPI_COMM_WORLD);
+    Word index = next_index;
+    for (int rank = 0; rank < _num_workers; ++rank) {
+      if (rank < _my_rank) index += counts[rank];
+      next_index += counts[rank];
+    }
+    Packets outgoing(_num_workers);
+    for (Word pair : eligible) {
+      outgoing[(index / batch) % _num_workers].push_back(pair);
+      ++index;
+    }
+    // exchange returns one ordered payload per source rank.
+    for (const auto &packet : exchange(outgoing, RouteBytes)) {
+      for (Word value : packet) {
+        const auto pair = unpack_ids(value);
+        tail.push_back(pair.first);
+        tail.push_back(pair.second);
+        if (tail.size() == 2u * batch) {
+          emit(tail);
+          tail.clear();
+        }
+      }
+    }
+  }
+
 public:
   EdgeRouter(const Program &program, const Table &q, const Table &l)
       : p(program), query(q), local(l), channels(p.arity) {
@@ -134,12 +172,15 @@ public:
   }
 
   template <class Emit> bool route(const vector<GMatchVertex *> &vertices, Emit output) {
-#ifdef PSPARQL_MATCHED_SHUFFLE
-    MatchedShuffle<Emit> emit(output);
-#else
-    Emit &emit = output;
-#endif
+    std::unique_ptr<MatchedShuffle<Emit>> shuffled;
+    if (shuffle_groups) shuffled.reset(new MatchedShuffle<Emit>(output));
+    auto emit = [&](const vector<int> &ids) {
+      if (shuffled) (*shuffled)(ids);
+      else output(ids);
+    };
     bool first_window = true;
+    Word next_index = 0;
+    vector<int> balanced_tail;
     map<vector<Word>, vector<int>> pending;
     size_t pending_seeds = 0;
     auto flush_pending = [&] {
@@ -187,6 +228,10 @@ public:
         }
       }
 
+      if (mode == Balanced) {
+        route_balanced_window(seeds, descriptions, next_index, balanced_tail, emit);
+        continue;
+      }
       // Encode a sketch once per local bucket; every seed then costs one word.
       map<vector<Word>, vector<Word>> local_buckets;
       Packets packets(_num_workers);
@@ -278,9 +323,8 @@ public:
       }
     }
     flush_pending();
-#ifdef PSPARQL_MATCHED_SHUFFLE
-    emit.flush();
-#endif
+    if (!balanced_tail.empty()) emit(balanced_tail);
+    if (shuffled) shuffled->flush();
     return true;
   }
 };

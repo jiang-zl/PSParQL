@@ -28,7 +28,12 @@ int main(int argc, char *argv[])
 {
     init_worker(&argc, &argv);
     if (argc < 4 || argc > 6 || atoi(argv[3]) < 1) {
-        if (!_my_rank) fprintf(stderr, "usage: run DATA QUERY THREADS [root|edge|endpoint|random|plain|full|residual|reuse|auto] [batch size 1..4096]\n");
+        if (!_my_rank) fprintf(stderr, "usage: run DATA QUERY THREADS [root|edge|endpoint|random|balanced|plain|full|residual|reuse|auto] [batch size 1..4096]\n");
+        worker_finalize();
+        return 2;
+    }
+    if (argc == 4) query_profiles::start(argv[0], argv[2]);
+    if (!edge_run::read_grouping_control(argc == 4)) {
         worker_finalize();
         return 2;
     }
@@ -50,9 +55,11 @@ int main(int argc, char *argv[])
     }
     int collect = getenv("PSPARQL_STATS") && !strcmp(getenv("PSPARQL_STATS"), "1");
     MPI_Bcast(&collect, 1, MPI_INT, 0, MPI_COMM_WORLD);
-    int footprint = getenv("PSPARQL_FOOTPRINT") && !strcmp(getenv("PSPARQL_FOOTPRINT"), "1");
+    const char *scope = getenv("PSPARQL_FOOTPRINT");
+    int footprint = scope && !strcmp(scope, "1") ? 2 : (scope && !strcmp(scope, "tasks"));
     MPI_Bcast(&footprint, 1, MPI_INT, 0, MPI_COMM_WORLD);
-    edge_run::footprints = footprint;
+    edge_run::footprints = footprint != 0;
+    edge_run::global_footprint = footprint == 2;
     edge_run::stats = collect || footprint;
     WorkerParams param;
     param.input_path = argv[1]; // the path of data graph in HDFS
