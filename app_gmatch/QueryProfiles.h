@@ -27,7 +27,7 @@ static std::map<int, unsigned long long> query_predicates;
 // tables.
 template <class Graphs, class Frequencies>
 void collect(const Graphs &graphs, const Frequencies &local) {
-  if (!enabled)
+  if (!enabled && !edge_run::is_direct(edge_run::mode))
     return;
   query_predicates.clear();
   for (const auto &graph : graphs)
@@ -210,9 +210,9 @@ inline Policy lookup(const std::vector<GMatchVertex *> &graph,
     if (registered != pattern && topology != shape.topology)
       continue;
     int m = 0;
-    while (m <= edge_run::Auto && mode != edge_run::mode_names[m])
+    while (m < edge_run::ModeCount && mode != edge_run::mode_names[m])
       ++m;
-    if (m > edge_run::Auto)
+    if (m == edge_run::ModeCount)
       continue;
     Rule anchor_rule = rules.at(rule);
     if (anchor_rule == Subject || anchor_rule == Object) {

@@ -43,6 +43,7 @@
 #include <unistd.h>  //sleep(sec)
 #include <queue>     //for std::priority_queue
 #include <algorithm> // for lsh partition
+#include <functional>
 
 using namespace std;
 
@@ -89,6 +90,8 @@ public:
    * 用 Map 存储的原因，是为了在处理其它 worker 的顶点拉取请求时，可以通过顶点 id 快速查找相应顶点
    */
   VTable local_table; // key-value store of my vertex
+  bool rdf_dictionary_ids = true;
+  int loaded_graph_files = 0;
 
   /**
    * 用于查询图分组的 LSH
@@ -151,7 +154,7 @@ public:
   /**
    * 存储各个 comper 的 task
    */
-  TaskMapT **taskmap_vec;
+  TaskMapT **taskmap_vec = nullptr;
 
   /**
    * worker 空闲状态标志位
@@ -165,7 +168,7 @@ public:
   /**
    * 当前 worker 含有的 comper （线程）
    */
-  Comper *compers; // dynamic array of compers
+  Comper *compers = nullptr; // dynamic array of compers
 
   //=======================================================
   // Trimmer
@@ -302,6 +305,7 @@ public:
    */
   void load_graph(const char *inpath, VertexVec &vVec)
   {
+    ++loaded_graph_files;
     TrimmerT *trimmer = NULL;
     if (global_trimmer != NULL)
       trimmer = (TrimmerT *)global_trimmer;
@@ -622,6 +626,38 @@ public:
     return best_part_id;
   }
 
+  void exchange_graph_rows(vector<VertexVec> &parts, VertexVec &rows)
+  {
+    rows.clear();
+    all_to_all(parts, GRAPH_LOAD_CHANNEL);
+    for (const auto &part : parts)
+      rows.insert(rows.end(), part.begin(), part.end());
+  }
+
+  // The loader supplies one sorted row per term per input file. A term can
+  // acquire incoming and outgoing edges in any number of those files.
+  void merge_graph_fragments(VertexVec &rows)
+  {
+    std::sort(rows.begin(), rows.end(), [](const VertexT *a, const VertexT *b) {
+      return a->id < b->id;
+    });
+    size_t kept = 0;
+    for (size_t first = 0; first < rows.size();) {
+      auto *row = rows[first];
+      auto &adj = row->value.adj;
+      size_t next = first + 1;
+      while (next < rows.size() && rows[next]->id == row->id) {
+        auto *fragment = rows[next++];
+        adj.insert(adj.end(), fragment->value.adj.begin(), fragment->value.adj.end());
+        delete fragment;
+      }
+      if (next != first + 1) finalize_adjacency(*row);
+      rows[kept++] = row;
+      first = next;
+    }
+    rows.resize(kept);
+  }
+
   /**
    * 同步图，即对读入的顶点数据进入分区，然后将其放入到分区表中相应的分区内，之后再将分区表中的数据发给相应的 worker。
    * 同时，当前 worker 也会接收其它 worker 发过来的分区数据（其它 worker 发过来的数据就是当前 worker 分区需要保存的数据）。
@@ -631,6 +667,22 @@ public:
    */
   void sync_graph(VertexVec &vVec)
   {
+    int files = loaded_graph_files;
+    if (_num_workers > 1)
+      MPI_Allreduce(MPI_IN_PLACE, &files, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+#if PARTITION_TYPE == 1
+    if (files > 1) {
+      // LSH depends on the complete adjacency. Co-locate fragments by term ID
+      // first so every term receives exactly one final partition assignment.
+      if (_num_workers > 1) {
+        vector<VertexVec> by_id(_num_workers);
+        for (auto *v : vVec)
+          by_id[std::hash<KeyT>()(v->id) % _num_workers].push_back(v);
+        exchange_graph_rows(by_id, vVec);
+      }
+      merge_graph_fragments(vVec);
+    }
+#endif
     // ResetTimer(4);
     // set send buffer
     vector<VertexVec> _loaded_parts(_num_workers); // 分区表，二维向量，一个元素即为一个 worker 的顶点集（即一个分区）
@@ -695,18 +747,11 @@ public:
     // }
     allreduce(*partition_table, PARTITION_CHANNEL); // 将分区表规约后，发送给所有 Worker
 #endif
-    // exchange vertices to add
-    all_to_all(_loaded_parts, GRAPH_LOAD_CHANNEL); // 将分区中的顶点数据发给相应的 worker，同时也接收其它 worker 发过来的数据（_loaded_parts 在发数据前是保存发送的数据，在发完数据后其用来保存接收的数据）
-
-    vVec.clear();
-    // 在 all_to_all 接收完当前 worker 的分区顶点数据后，__loaded_parts 存储的是其它 worker 发送给当前 worker 的分区顶点数据（简而言之，即 __loaded_parts 保存当前 worker 的分区数据）
-    // 注意：all_to_all 调用前，_loaded_parts 保存发送的数据；调用后，保存接收的分区数据
-    // collect vertices to add 将 _loaded_parts 二维向量的数据全部放入到一维向量 vVec （即本地顶点列表）中
-    for (int i = 0; i < _num_workers; i++)
-    {
-      vVec.insert(vVec.end(), _loaded_parts[i].begin(), _loaded_parts[i].end());
-    }
-    _loaded_parts.clear();
+    exchange_graph_rows(_loaded_parts, vVec);
+#if PARTITION_TYPE == 0
+    // The normal hash exchange already brought all fragments of a term here.
+    if (files > 1) merge_graph_fragments(vVec);
+#endif
     // StopTimer(4);
     // PrintTimer("Reduce Time",4);
   };
@@ -716,6 +761,7 @@ public:
     for (int i = 0; i < vVec.size(); i++)
     {
       VertexT *v = vVec[i];
+      if (v->id < 0 || v->id != v->value.l) rdf_dictionary_ids = false;
       local_table[v->id] = v;
     }
   }
@@ -1194,6 +1240,7 @@ public:
   // program entry point
   virtual void collect_query_statistics() {}
   virtual void prepare_seed_tasks() {}
+  virtual bool compute_direct(FinalT &) { return false; }
 
   void run(const WorkerParams &params)
   {
@@ -1264,6 +1311,12 @@ public:
     //  vertexes 是当前 worker 读取的顶点，因为读取到的顶点不一定是分区到当前 worker ，因此通过 sync_graph 操作将顶点进行分区并发送给相应的分区（即 worker）
     sync_graph(vertexes); // 作用，数据归位，将根据顶点 id 的哈希值进行分区，然后将顶点数据发给其真正应该所处的 worker
     collect_query_statistics();
+    // The map deserializer inserts entries. A broadcast must replace prior
+    // per-split values so every rank builds the same execution plan.
+    if (_my_rank != MASTER_RANK) {
+      data_vertex_label_frequency.clear();
+      data_edge_label_frequency.clear();
+    }
     broadcast_data(data_vertex_label_frequency);
     broadcast_data(data_edge_label_frequency);
 
@@ -1433,6 +1486,18 @@ public:
     detect_common_subgraph(lsh_query_graph_group); // 开启组内的查询图合并之后，才需要检测公共子图
 #endif
 
+    auto finish_tasks = [&] {
+      StopTimer(WORKER_TIMER);
+      PrintTimer("Task Time", WORKER_TIMER);
+      cout << "Worker " << _my_rank << " finished" << endl;
+      for (const auto &item : lsh_query_graph_group) delete item.second;
+    };
+    if (global_agg && compute_direct(*static_cast<FinalT *>(global_agg))) {
+      global_end_label = true;
+      finish_tasks();
+      if (_my_rank == MASTER_RANK) get_aggregator()->printFinal(*static_cast<FinalT *>(global_agg));
+      return;
+    }
     prepare_seed_tasks();
     // 创建并启动一个 ReqServer 线程，负责接收请求和处理请求
     // set up ReqServer (containing RespQueue), let it know local_table for responding reqs
@@ -1476,23 +1541,7 @@ public:
       usleep(STATUS_SYNC_TIME_GAP);
     }
 
-    StopTimer(WORKER_TIMER);
-    PrintTimer("Task Time", WORKER_TIMER);
-    // PrintTimer("Communication Time", COMMUNICATION_TIMER);
-    // PrintTimer("Serialization Time", SERIALIZATION_TIMER);
-    // PrintTimer("Transfer Time", TRANSFER_TIMER);
-
-    cout << "Worker " << _my_rank << " finished" << endl;
-    // 释放分组内存
-    for (const auto &item : lsh_query_graph_group)
-    {
-      QueryGroup *group_ptr = item.second;
-      if (group_ptr != NULL)
-      {
-        delete group_ptr;
-        group_ptr = NULL;
-      }
-    }
+    finish_tasks();
 
     // 处理完所有计算任务后，结束迭代计算。如果设置了聚合器，则释放聚合器的内存（调用聚合器的析构方法，在析构方法中会调用 agg_sync，从而真正聚合数据）
     if (global_aggregator != NULL)
