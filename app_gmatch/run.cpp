@@ -28,7 +28,7 @@ int main(int argc, char *argv[])
 {
     init_worker(&argc, &argv);
     if (argc < 4 || argc > 6 || atoi(argv[3]) < 1) {
-        if (!_my_rank) fprintf(stderr, "usage: run DATA QUERY THREADS [root|edge|endpoint|random|balanced|plain|full|residual|reuse|auto] [batch size 1..4096]\n");
+        if (!_my_rank) fprintf(stderr, "usage: run DATA QUERY THREADS [root|edge|endpoint|random|balanced|plain|full|residual|reuse|auto|star|pivot|packed-star|reduced-pivot] [batch size 1..4096]\n");
         worker_finalize();
         return 2;
     }
@@ -39,8 +39,8 @@ int main(int argc, char *argv[])
     }
     if (argc >= 5) {
         int i = 0;
-        while (i <= edge_run::Auto && strcmp(argv[4], edge_run::mode_names[i])) ++i;
-        if (i > edge_run::Auto) {
+        while (i < edge_run::ModeCount && strcmp(argv[4], edge_run::mode_names[i])) ++i;
+        if (i == edge_run::ModeCount) {
             if (!_my_rank) fprintf(stderr, "Unknown query mode: %s\n", argv[4]);
             worker_finalize();
             return 2;

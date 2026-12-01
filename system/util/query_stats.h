@@ -8,9 +8,14 @@
 #include <mpi.h>
 
 namespace edge_run {
-enum Mode { Root, Solo, Endpoint, Random, Plain, Full, Residual, Reuse, Balanced, Auto };
+enum Mode { Root, Solo, Endpoint, Random, Plain, Full, Residual, Reuse, Balanced, Auto,
+            LocalStar, Pivot, PackedStar, ReducedPivot, ModeCount };
 static const char *const mode_names[] = {"root", "edge",     "endpoint", "random", "plain",
-                                         "full", "residual", "reuse",    "balanced", "auto"};
+                                         "full", "residual", "reuse",    "balanced", "auto",
+                                         "star", "pivot", "packed-star", "reduced-pivot"};
+static_assert(sizeof(mode_names) / sizeof(*mode_names) == ModeCount, "missing query mode name");
+inline bool is_pivot(Mode m) { return m == Pivot || m == ReducedPivot; }
+inline bool is_direct(Mode m) { return m == LocalStar || m == PackedStar || is_pivot(m); }
 static Mode mode = Auto;
 static bool auto_root = false;
 static int batch = 4096;
@@ -18,6 +23,7 @@ static bool stats = false;
 static bool footprints = false;
 static bool global_footprint = true;
 static unsigned long long rank_max_task_triples = 0;
+static unsigned long long rank_max_preparation_triples = 0;
 #ifdef PSPARQL_MATCHED_SHUFFLE
 static bool shuffle_groups = true;
 #else
@@ -39,12 +45,18 @@ enum Metric {
   TripleCopies,
   UniqueVertices,
   UniqueTriples,
+  IndexItems,
+  ProbeItems,
+  CandidateRows,
+  PreparationRows,
+  PreparationTriples,
   Metrics
 };
 static const char *const names[] = {
     "seeds",         "groups",        "multi_seed_groups", "scan_items",      "list_builds",
     "intersections", "summary_items", "summary_bytes",     "route_bytes",     "response_bytes",
-    "memo_hits",     "vertex_copies", "triple_copies",     "unique_vertices", "unique_triples"};
+    "memo_hits",     "vertex_copies", "triple_copies",     "unique_vertices", "unique_triples",
+    "index_items",   "probe_items",   "candidate_rows", "preparation_rows", "preparation_triples"};
 static std::atomic<unsigned long long> totals[Metrics]{};
 static thread_local unsigned long long local[Metrics]{};
 inline void add(Metric m, size_t n = 1) {
@@ -68,17 +80,18 @@ inline void report(int rank) {
   for (int i = 0; i < Metrics; ++i)
     src[i] = totals[i].load();
   MPI_Reduce(src, sum, Metrics, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
-  unsigned long long max_task_triples = 0;
+  unsigned long long peaks[] = {rank_max_task_triples, rank_max_preparation_triples};
+  unsigned long long global_peaks[2] = {};
   if (footprints)
-    MPI_Reduce(&rank_max_task_triples, &max_task_triples, 1, MPI_UNSIGNED_LONG_LONG,
-               MPI_MAX, 0, MPI_COMM_WORLD);
+    MPI_Reduce(peaks, global_peaks, 2, MPI_UNSIGNED_LONG_LONG, MPI_MAX, 0, MPI_COMM_WORLD);
   if (rank == 0) {
     printf("PSPARQL_METRICS mode=%s selected=%s", auto_root ? "auto" : mode_names[mode],
            mode == Auto ? "reuse" : mode_names[mode]);
     for (int i = 0; i < Metrics; ++i)
       printf(" %s=%llu", names[i], sum[i]);
     if (footprints)
-      printf(" max_task_triples=%llu global_footprint=%d", max_task_triples, global_footprint);
+      printf(" max_task_triples=%llu max_preparation_triples=%llu global_footprint=%d",
+             global_peaks[0], global_peaks[1], global_footprint);
     puts("");
   }
 }

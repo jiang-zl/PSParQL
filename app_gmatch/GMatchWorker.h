@@ -6,6 +6,10 @@
 #include "EdgeRouting.h"
 #include "QueryProfiles.h"
 #include "GroupingControl.h"
+#include "LocalStar.h"
+#include "QueryDomain.h"
+#include "PivotMatch.h"
+#include "PackedStar.h"
 #include <limits>
 
 class GMatchWorker : public Worker<GMatchComper>
@@ -15,6 +19,63 @@ public:
 
   void collect_query_statistics() override {
     query_profiles::collect(query_vertexes, data_edge_label_frequency);
+  }
+
+  bool compute_direct(FinalT &result) override {
+    const auto mode = edge_run::mode;
+    if (!edge_run::is_direct(mode)) return false;
+    if (query_vertexes.size() == 1 && plan_list_table.begin()->second.size() != query_vertexes.front().size()) {
+      if (_my_rank == MASTER_RANK) std::fprintf(stderr, "Direct query execution requires a connected query graph\n");
+      MPI_Abort(MPI_COMM_WORLD, 2);
+    }
+    local_star::Plan star;
+    pivot_match::Plan pivot;
+    int supported = query_vertexes.size() == 1 && rdf_dictionary_ids;
+    if (supported) {
+      if (edge_run::is_pivot(mode)) {
+        const auto &roles = edge_run::programs.at(plan_list_table.begin()->first).roles;
+        const int preferred = roles.front().id >= 0 && roles.size() > 1 ? roles[1].id : roles.front().id;
+        supported = pivot_match::compile(query_vertexes.front(), preferred, pivot);
+      } else {
+        supported = local_star::compile(query_vertexes.front(), star);
+      }
+    }
+    MPI_Allreduce(MPI_IN_PLACE, &supported, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if (!supported) {
+      edge_run::mode = edge_run::Root;
+      if (_my_rank == MASTER_RANK) std::fprintf(stderr, "QUERY_EXECUTION fallback=root\n");
+      return false;
+    }
+    const int center = edge_run::is_pivot(mode) ? pivot.center : star.center;
+    std::vector<GMatchVertex *> posting;
+    const auto &centers = query_domain::candidates(*query_graph_table.find(center)->second,
+                                                    local_table, vertexes, posting);
+    std::array<unsigned long long, 2> partial{};
+    try {
+      if (edge_run::is_pivot(mode))
+        partial[0] = pivot_match::evaluate(pivot, centers, local_table, edge_run::batch,
+                                           mode == edge_run::ReducedPivot);
+      else if (mode == edge_run::PackedStar)
+        partial[0] = packed_star::evaluate(star, centers, edge_run::batch, true);
+      else
+        partial[0] = local_star::evaluate(star, centers, edge_run::batch, true);
+    } catch (const std::overflow_error &) {
+      partial[1] = 1;
+    }
+    std::vector<unsigned long long> parts(2 * _num_workers);
+    MPI_Allgather(partial.data(), 2, MPI_UNSIGNED_LONG_LONG, parts.data(), 2, MPI_UNSIGNED_LONG_LONG, MPI_COMM_WORLD);
+    size_t total = 0;
+    for (int rank = 0; rank < _num_workers; ++rank) {
+      if (parts[2 * rank + 1] || parts[2 * rank] > std::numeric_limits<size_t>::max() - total) {
+        if (_my_rank == MASTER_RANK) std::fprintf(stderr, "Query result exceeds the supported count width\n");
+        MPI_Abort(MPI_COMM_WORLD, 2);
+      }
+      total += parts[2 * rank];
+    }
+    result[plan_list_table.begin()->first] = total;
+    if (_my_rank == MASTER_RANK)
+      std::printf("QUERY_EXECUTION mode=%s center=%d\n", edge_run::mode_names[mode], center);
+    return true;
   }
 
   void prepare_seed_tasks() override
