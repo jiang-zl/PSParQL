@@ -142,8 +142,9 @@ the number of matching results for query is: 6
 
 ## Single-query edge grouping
 
-The existing `run DATA QUERY THREADS` invocation uses `auto`. Use a fourth
-argument to select a strategy and a fifth for the maximum seeds per task
+The three-argument invocation selects a plan using the query filename and
+`run.profiles` beside the executable. A fourth argument selects a strategy
+explicitly and a fifth sets the maximum seeds per task
 (default 4096). All ranks in one job must use the same executable and arguments.
 
 | Mode | Seed and grouping |

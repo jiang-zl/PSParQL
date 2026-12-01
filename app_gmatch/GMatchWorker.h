@@ -4,12 +4,18 @@
 #include "subg-dev.h"
 #include "GMatchComper.h"
 #include "EdgeRouting.h"
+#include "QueryProfiles.h"
+#include "GroupingControl.h"
 #include <limits>
 
 class GMatchWorker : public Worker<GMatchComper>
 {
 public:
   GMatchWorker(int num_compers) : Worker<GMatchComper>(num_compers) {}
+
+  void collect_query_statistics() override {
+    query_profiles::collect(query_vertexes, data_edge_label_frequency);
+  }
 
   void prepare_seed_tasks() override
   {
@@ -702,13 +708,25 @@ public:
   {
     // 选择最佳根顶点，广度遍历查询图
     hash_map<VertexID, vector<query_judge>> &combine_tag_table = *(hash_map<VertexID, vector<query_judge>> *)global_query_combine_tag;
-    float best_cost = numeric_limits<float>::max();
-    float cost = 0.0f;
+    double best_cost = numeric_limits<double>::max();
+    double cost = 0.0;
 
+    query_profiles::Policy runtime;
+    const bool single_query = query_vertexes.size() == 1;
+    if (query_profiles::enabled)
+      runtime = query_profiles::select(vec, single_query);
+    const bool prefer_constant = query_profiles::enabled
+        ? runtime.rule == query_profiles::Constant : ENABLE_LUBM_Q2_Q4_Q5_Q6 == 1;
+    auto constant_cost = [&](const QueryVertex &v) -> double {
+      if (!prefer_constant || v.value.l < 0 || v.value.adj.empty()) return 0.0;
+      auto found = data_vertex_label_frequency.find(v.value.l);
+      if (found == data_vertex_label_frequency.end()) return 0.0;
+      return static_cast<double>(found->second) / v.value.adj.size();
+    };
     QueryVertex *root_from = NULL, *root_to = NULL; // 根顶点
     for (const auto &v1 : vec)
     {
-      float cost1 = 1.0f * data_vertex_label_frequency[v1->value.l] / v1->value.adj.size();
+      const double cost1 = constant_cost(*v1);
 
       for (const auto &v2_adj : v1->value.adj)
       {
@@ -716,63 +734,67 @@ public:
         VertexT *v2 = query_graph_table[v2_id];
         EdgeLabel el = v2_adj.el;
 
-        float cost2 = 1.0f * data_vertex_label_frequency[v2->value.l] / v2->value.adj.size();
+        const double cost2 = constant_cost(*v2);
 
-#if ENABLE_LUBM_Q2_Q4_Q5_Q6 == 1
-        if (NULL == root_from || NULL == root_to)
-        {
-          if (EdgeDirect::OUT == v2_adj.d)
-            root_from = v1, root_to = v2;
-          else
-            root_from = v2, root_to = v1;
-        }
-        if (v1->id > 0 && v2->id > 0)
-        {
-          cost = min(cost1, cost2);
-          if (best_cost > cost)
+        if (prefer_constant) {
+          if (NULL == root_from || NULL == root_to)
           {
-            best_cost = cost;
-            if (cost1 < cost2)
+            if (EdgeDirect::OUT == v2_adj.d)
               root_from = v1, root_to = v2;
             else
               root_from = v2, root_to = v1;
           }
-        }
-        else if (v1->id > 0)
-        {
-          cost = cost1;
-          if (best_cost > cost)
+          if (v1->id > 0 && v2->id > 0)
+          {
+            cost = min(cost1, cost2);
+            if (best_cost > cost)
+            {
+              best_cost = cost;
+              if (cost1 < cost2)
+                root_from = v1, root_to = v2;
+              else
+                root_from = v2, root_to = v1;
+            }
+          }
+          else if (v1->id > 0)
+          {
+            cost = cost1;
+            if (best_cost > cost)
+            {
+              best_cost = cost;
+              root_from = v1, root_to = v2;
+            }
+          }
+          else if (v2->id > 0)
+          {
+            cost = cost2;
+            if (best_cost > cost)
+            {
+              best_cost = cost;
+              root_from = v2, root_to = v1;
+            }
+          }
+          else
+          {
+            // 不处理
+          }
+        } else {
+          cost = query_profiles::enabled ? query_profiles::query_predicates.at(el) : data_edge_label_frequency[el];
+          if (cost < best_cost)
           {
             best_cost = cost;
-            root_from = v1, root_to = v2;
+            if (EdgeDirect::IN == v2_adj.d)
+              root_from = v1, root_to = v2;
+            else if (EdgeDirect::OUT == v2_adj.d)
+              root_from = v2, root_to = v1;
           }
         }
-        else if (v2->id > 0)
-        {
-          cost = cost2;
-          if (best_cost > cost)
-          {
-            best_cost = cost;
-            root_from = v2, root_to = v1;
-          }
-        }
-        else
-        {
-          // 不处理
-        }
-#else
-        cost = 1.0f * data_edge_label_frequency[el];
-        if (cost < best_cost)
-        {
-          best_cost = cost;
-          if (EdgeDirect::IN == v2_adj.d)
-            root_from = v1, root_to = v2;
-          else if (EdgeDirect::OUT == v2_adj.d)
-            root_from = v2, root_to = v1;
-        }
-#endif
       }
     }
+
+    if (query_profiles::enabled && root_from && root_to)
+      query_profiles::choose_anchor(runtime, vec, query_graph_table, local_table,
+                                    query_profiles::query_predicates, single_query, root_from, root_to);
 
     vector<QueryVertex> first_level;  // 记录第一层的顶点，实际即记录根顶点
     int pop_num = 0;                  // 记录每层出队元素的个数
@@ -912,16 +934,27 @@ public:
     MatchingQueryPlan(plan_order_list, plan_list, combine_tag_table, query_last);
 #endif
 
+    edge_run::apply_grouping_control(single_query);
     if (edge_run::mode != edge_run::Root) {
       const AdjItem *anchor = nullptr;
       for (const auto &edge : root_from->value.adj) {
         if (edge.id != root_to->id) continue;
+        if ((runtime.rule == query_profiles::Subject || runtime.rule == query_profiles::Object) &&
+            edge.el == runtime.predicate) { anchor = &edge; break; }
         if (!anchor || data_edge_label_frequency[edge.el] < data_edge_label_frequency[anchor->el])
           anchor = &edge;
       }
       if (!anchor) throw logic_error("missing query anchor");
-      edge_run::programs.emplace(root_from->id, edge_run::Program(plan_list, query_graph_table,
-                                                                 root_to->id, *anchor));
+      auto inserted = edge_run::programs.emplace(root_from->id, edge_run::Program(
+          plan_list, query_graph_table, root_to->id, *anchor));
+      if (_my_rank == 0 && edge_run::stats) {
+        std::ostringstream order;
+        for (const auto &role : inserted.first->second.roles) order << role.id << ',';
+        std::fprintf(stderr, "EDGE_PLAN first=%d second=%d predicate=%d dir=%d roles=%s grouping=%s batch=%d shuffle=%d\n",
+                     root_from->id, root_to->id, anchor->el, static_cast<int>(anchor->d),
+                     order.str().c_str(), edge_run::mode_names[edge_run::mode], edge_run::batch,
+                     edge_run::shuffle_groups);
+      }
     }
 
 #ifndef RELEASE

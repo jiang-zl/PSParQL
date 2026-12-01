@@ -1192,6 +1192,7 @@ public:
 
   //=======================================================
   // program entry point
+  virtual void collect_query_statistics() {}
   virtual void prepare_seed_tasks() {}
 
   void run(const WorkerParams &params)
@@ -1262,6 +1263,7 @@ public:
     // send vertices according to hash_id (reduce)
     //  vertexes 是当前 worker 读取的顶点，因为读取到的顶点不一定是分区到当前 worker ，因此通过 sync_graph 操作将顶点进行分区并发送给相应的分区（即 worker）
     sync_graph(vertexes); // 作用，数据归位，将根据顶点 id 的哈希值进行分区，然后将顶点数据发给其真正应该所处的 worker
+    collect_query_statistics();
     broadcast_data(data_vertex_label_frequency);
     broadcast_data(data_edge_label_frequency);
 
