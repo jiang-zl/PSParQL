@@ -175,7 +175,8 @@ inline Shape describe(const std::vector<GMatchVertex *> &graph) {
 }
 
 inline Policy lookup(const std::vector<GMatchVertex *> &graph,
-                     unsigned long long triples) {
+                     unsigned long long triples, bool *may_use_yago = nullptr) {
+  if (may_use_yago) *may_use_yago = false;
   if (key.empty())
     return {};
   std::ifstream input(file);
@@ -190,6 +191,7 @@ inline Policy lookup(const std::vector<GMatchVertex *> &graph,
                                                     {"object", Object}};
   auto shape = describe(graph);
   Policy family;
+  bool have_layout = false;
   std::pair<bool, unsigned long long> nearest{true, ~0ULL};
   std::string line;
   while (std::getline(input, line)) {
@@ -223,15 +225,26 @@ inline Policy lookup(const std::vector<GMatchVertex *> &graph,
         std::pair<unsigned long long, int> best{~0ULL, 0};
         for (const auto &item : shape.predicates) {
           if (item.second == marked && shape.occurrences.at(item.first) == 1)
-            best =
-                std::min(best, std::make_pair(query_predicates.at(item.first),
-                                              item.first));
+            best = std::min(best, std::make_pair(may_use_yago ? 0ULL : query_predicates.at(item.first),
+                                                 item.first));
         }
+        if (best.first == ~0ULL) continue;
         predicate = best.second;
       }
       auto count = shape.occurrences.find(predicate);
       if (count == shape.occurrences.end() || count->second != 1)
         continue;
+    }
+    if (may_use_yago) {
+      // During input loading the triple count is still unknown. Keep the
+      // sparse index if a selectable scale on the preferred layout uses it.
+      if (same_layout && !have_layout) {
+        have_layout = true;
+        *may_use_yago = false;
+      }
+      if (same_layout || !have_layout)
+        *may_use_yago |= edge_run::is_yago(static_cast<edge_run::Mode>(m));
+      continue;
     }
     Policy p;
     p.rule = anchor_rule;

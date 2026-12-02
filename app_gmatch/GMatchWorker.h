@@ -10,10 +10,66 @@
 #include "QueryDomain.h"
 #include "PivotMatch.h"
 #include "PackedStar.h"
+#include "YagoCount.h"
 #include <limits>
+#include <unordered_set>
 
 class GMatchWorker : public Worker<GMatchComper>
 {
+  yago_match::Plan yago;
+  bool yago_shape = false;
+  std::unordered_set<int> first_starts, second_starts;
+
+  void prepare_start_index() override {
+    if (query_vertexes.size() != 1 || edge_run::control_mode >= 0) return;
+    if (!edge_run::is_yago(edge_run::mode) &&
+        !(query_profiles::enabled && query_profiles::key.compare(0, 6, "YAGO_Q") == 0)) return;
+    yago_shape = yago_match::compile(query_vertexes.front(), yago);
+    if (!yago_shape) return;
+    int wanted = yago_match::accepts(yago.kind, edge_run::mode);
+    if (query_profiles::enabled) {
+      if (_my_rank == MASTER_RANK) {
+        bool possible = false;
+        query_profiles::lookup(query_vertexes.front(), 0, &possible);
+        wanted = possible;
+      }
+      MPI_Bcast(&wanted, 1, MPI_INT, MASTER_RANK, MPI_COMM_WORLD);
+    }
+    collect_start_ids = wanted;
+    start_predicate = yago.link;
+    second_start_predicate = yago.kind == yago_match::Kind::Q2 ? yago.other_link : yago.link;
+  }
+
+  void remember_start_edge(VertexID subject, EdgeLabel predicate, VertexID object) override {
+    // An input file may contain only part of a term's adjacency. Route these
+    // sparse lists to the final row owners after graph partitioning.
+    if (predicate == start_predicate) first_starts.insert(subject);
+    else second_starts.insert(subject);
+    if (yago.kind == yago_match::Kind::Q4) second_starts.insert(object);
+  }
+
+  const std::vector<GMatchVertex *> &yago_candidates(std::vector<GMatchVertex *> &posting) {
+    const bool second = yago.incoming || (yago.kind == yago_match::Kind::Q2 && yago.link != start_predicate);
+    const auto &starts = second ? second_starts : first_starts;
+    edge_run::Packets outgoing(_num_workers);
+    for (int id : starts) outgoing[hash(id)].push_back(id);
+    auto incoming = edge_run::exchange(outgoing, edge_run::RouteBytes);
+    first_starts.clear();
+    second_starts.clear();
+    std::vector<int> ids;
+    for (const auto &packet : incoming) ids.insert(ids.end(), packet.begin(), packet.end());
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    posting.reserve(ids.size());
+    for (int id : ids) {
+      auto row = local_table.find(id);
+      if (row == local_table.end()) throw std::logic_error("YAGO start reached incorrect owner");
+      posting.push_back(row->second);
+    }
+    edge_run::add(edge_run::IndexItems, ids.size());
+    return posting;
+  }
+
 public:
   GMatchWorker(int num_compers) : Worker<GMatchComper>(num_compers) {}
 
@@ -32,7 +88,16 @@ public:
     pivot_match::Plan pivot;
     int supported = query_vertexes.size() == 1 && rdf_dictionary_ids;
     if (supported) {
-      if (edge_run::is_pivot(mode)) {
+      if (edge_run::is_yago(mode)) {
+        supported = yago_shape && yago_match::accepts(yago.kind, mode);
+        if (supported) {
+          yago.late_names = mode == edge_run::YagoCityFirst;
+          yago.incoming = yago.kind == yago_match::Kind::Q4 && plan_list_table.begin()->first == yago.other_center;
+          if (yago.kind == yago_match::Kind::Q2 &&
+              query_profiles::query_predicates.at(yago.other_link) < query_profiles::query_predicates.at(yago.link))
+            std::swap(yago.link, yago.other_link);
+        }
+      } else if (edge_run::is_pivot(mode)) {
         const auto &roles = edge_run::programs.at(plan_list_table.begin()->first).roles;
         const int preferred = roles.front().id >= 0 && roles.size() > 1 ? roles[1].id : roles.front().id;
         supported = pivot_match::compile(query_vertexes.front(), preferred, pivot);
@@ -46,13 +111,18 @@ public:
       if (_my_rank == MASTER_RANK) std::fprintf(stderr, "QUERY_EXECUTION fallback=root\n");
       return false;
     }
-    const int center = edge_run::is_pivot(mode) ? pivot.center : star.center;
+    int center = edge_run::is_pivot(mode) ? pivot.center : star.center;
+    if (edge_run::is_yago(mode)) center = yago.incoming ? yago.other_center : yago.center;
     std::vector<GMatchVertex *> posting;
-    const auto &centers = query_domain::candidates(*query_graph_table.find(center)->second,
-                                                    local_table, vertexes, posting);
+    const auto &centers = edge_run::is_yago(mode) && collect_start_ids
+                          ? yago_candidates(posting)
+                          : query_domain::candidates(*query_graph_table.find(center)->second,
+                                                     local_table, vertexes, posting);
     std::array<unsigned long long, 2> partial{};
     try {
-      if (edge_run::is_pivot(mode))
+      if (edge_run::is_yago(mode))
+        partial[0] = yago_match::evaluate(yago, centers, local_table, edge_run::batch);
+      else if (edge_run::is_pivot(mode))
         partial[0] = pivot_match::evaluate(pivot, centers, local_table, edge_run::batch,
                                            mode == edge_run::ReducedPivot);
       else if (mode == edge_run::PackedStar)

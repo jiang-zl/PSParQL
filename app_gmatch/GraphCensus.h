@@ -46,7 +46,7 @@ inline void record(const GMatchSubgraph &g) {
 // Distribute the distinct-union calculation itself. Diagnostic traffic never
 // enters the query byte counters or Task Time.
 inline void finish_footprints() {
-  if (!footprints || !global_footprint)
+  if (!footprints || !global_footprint || mode == YagoActor)
     return;
   Packets vertices(_num_workers), triples(_num_workers);
   for (int id : rank_footprint.vertices)
