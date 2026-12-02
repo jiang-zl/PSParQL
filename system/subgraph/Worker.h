@@ -92,6 +92,8 @@ public:
   VTable local_table; // key-value store of my vertex
   bool rdf_dictionary_ids = true;
   int loaded_graph_files = 0;
+  bool collect_start_ids = false;
+  EdgeLabel start_predicate = 0, second_start_predicate = 0;
 
   /**
    * 用于查询图分组的 LSH
@@ -428,6 +430,8 @@ public:
       if (isDataGraph)
       {
         data_edge_label_frequency[temp.el]++;
+        if (collect_start_ids && (temp.el == start_predicate || temp.el == second_start_predicate))
+          remember_start_edge(id, temp.el, temp.id);
       }
     }
   }
@@ -1238,6 +1242,8 @@ public:
 
   //=======================================================
   // program entry point
+  virtual void prepare_start_index() {}
+  virtual void remember_start_edge(VertexID, EdgeLabel, VertexID) {}
   virtual void collect_query_statistics() {}
   virtual void prepare_seed_tasks() {}
   virtual bool compute_direct(FinalT &) { return false; }
@@ -1269,6 +1275,7 @@ public:
     broadcast_data(query_vertexes);
     // LOG_WARN("同步查询图后，查询图顶点数量：%d\n", (int)query_vertexes.size());
     set_query_graph_data(query_vertexes);
+    prepare_start_index();
 
     // 遍历查询图中所有的查询点，获取查询点的标签集合，从而在导入数据时剪枝
     for (int i = 0; i < query_vertexes.size(); i++)

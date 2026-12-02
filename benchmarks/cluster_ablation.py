@@ -98,7 +98,7 @@ def measure(args, directory, query, arm, wrapper, cap):
         missing = ", ".join(sorted(required - stats.keys()))
         raise RuntimeError(f"Missing measurement counters ({missing}). See {log}")
     profile = re.search(r"QUERY_PROFILE (\S+) mode=\S+ batch=(\d+)", lines)
-    edge_plan = re.search(r"EDGE_PLAN (first=.*? roles=\S+) grouping=(\w+) batch=(\d+) shuffle=(\d)", lines)
+    edge_plan = re.search(r"EDGE_PLAN (first=.*? roles=\S+) grouping=(\S+) batch=(\d+) shuffle=(\d)", lines)
     if arm in CONTROLS:
         mode = {"single": "edge", "hash": "random", "shuffle-full": "full",
                 "shuffle-reuse": "reuse"}.get(arm, arm)
@@ -113,6 +113,8 @@ def measure(args, directory, query, arm, wrapper, cap):
     # An unmodified 17b9ba8 binary ignores the tasks-only census option.
     if "max_task_triples" not in stats:
         row["triple_copies"] = None
+    if stats.get("task_rdf_footprint_collected") == "0":
+        row["triple_copies"] = row["max_task_triples"] = None
     row["bindings_combined"] = row["seeds"] - row["groups"] if row["groups"] is not None else None
     row["scan_plus_signature"] = (row["scan_items"] + row["summary_items"]
                                   if row["scan_items"] is not None and row["summary_items"] is not None else None)

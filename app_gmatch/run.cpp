@@ -28,7 +28,7 @@ int main(int argc, char *argv[])
 {
     init_worker(&argc, &argv);
     if (argc < 4 || argc > 6 || atoi(argv[3]) < 1) {
-        if (!_my_rank) fprintf(stderr, "usage: run DATA QUERY THREADS [root|edge|endpoint|random|balanced|plain|full|residual|reuse|auto|star|pivot|packed-star|reduced-pivot] [batch size 1..4096]\n");
+        if (!_my_rank) fprintf(stderr, "usage: run DATA QUERY THREADS [root|edge|endpoint|random|balanced|plain|full|residual|reuse|auto|star|pivot|packed-star|reduced-pivot|yago-names-first|yago-city-first|yago-fused|yago-actor] [batch size 1..4096]\n");
         worker_finalize();
         return 2;
     }
