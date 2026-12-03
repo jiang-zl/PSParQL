@@ -11,6 +11,7 @@
 #include "PivotMatch.h"
 #include "PackedStar.h"
 #include "YagoCount.h"
+#include "YagoQ4Input.h"
 #include "GeneralQuery.h"
 #include <limits>
 #include <unordered_set>
@@ -19,6 +20,8 @@ class GMatchWorker : public Worker<GMatchComper>
 {
   yago_match::Plan yago;
   bool yago_shape = false;
+  bool q4_predicates = false;
+  std::unique_ptr<yago_match::Q4Input> reciprocal_input;
   std::unordered_set<int> first_starts, second_starts;
   general_query::InputFilter general_filter;
   local_star::Plan star;
@@ -39,17 +42,42 @@ class GMatchWorker : public Worker<GMatchComper>
         MPI_Bcast(options, 2, MPI_INT, MASTER_RANK, MPI_COMM_WORLD);
       }
       if (!options[0]) filter_input_edges = general_filter.compile(query_vertexes.front());
-      if (!options[1] || edge_run::control_mode >= 0) return;
+      if (!options[1]) return;
     } else if (!edge_run::is_yago(edge_run::mode)) return;
     yago_shape = yago_match::compile(query_vertexes.front(), yago);
     if (!yago_shape) return;
-    collect_start_ids = query_profiles::enabled || yago_match::accepts(yago.kind, edge_run::mode);
+    if (!query_profiles::enabled && !yago_match::accepts(yago, edge_run::mode)) return;
+    collect_start_ids = edge_run::control_mode < 0;
+    if (yago.kind == yago_match::Kind::Q4) {
+      filter_input_edges = q4_predicates = true;
+      if (yago.reciprocal) {
+        defer_input_rows = true;
+        reciprocal_input.reset(new yago_match::Q4Input);
+      }
+      if (_my_rank == MASTER_RANK)
+        std::fprintf(stderr, "Q4_INPUT_PLAN variant=%s marriage=%d birthplace=%d name=%d\n",
+                     yago.reciprocal ? "reciprocal" : "directed", yago.link, yago.birth, yago.name);
+    }
     start_predicate = yago.link;
     second_start_predicate = yago.kind == yago_match::Kind::Q2 ? yago.other_link : yago.link;
   }
 
   bool keep_input_edge(Label subject, const AdjItem &edge, bool self) const override {
+    if (q4_predicates) return edge.el == yago.link || edge.el == yago.birth || edge.el == yago.name;
     return general_filter.accepts(subject, edge, self);
+  }
+
+  void stage_input_edge(VertexID subject, Label label, const AdjItem &edge) override {
+    reciprocal_input->add(yago, subject, label, edge);
+  }
+
+  void finish_staged_input() override {
+    VTable rows;
+    reciprocal_input->finish(yago, [&](int id, Label label, const AdjItem &edge) {
+      append_input_edge(rows, input_row(rows, id, label), edge);
+      if (collect_start_ids && edge.el == yago.link) first_starts.insert(id);
+    });
+    append_input_rows(rows, vertexes);
   }
 
   void choose_general_operator(const VertexVec &graph, const GMatchVertex &first, const GMatchVertex &second,
@@ -118,14 +146,42 @@ class GMatchWorker : public Worker<GMatchComper>
 public:
   GMatchWorker(int num_compers) : Worker<GMatchComper>(num_compers) {}
 
-  void collect_query_statistics() override {
-    query_profiles::collect(query_vertexes, data_edge_label_frequency);
-    if (filter_input_edges && edge_run::stats) {
-      unsigned long long raw = 0;
-      MPI_Reduce(&input_edges_read, &raw, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MASTER_RANK, MPI_COMM_WORLD);
-      if (_my_rank == MASTER_RANK)
-        std::printf("GENERAL_INPUT read=%llu retained=%llu\n", raw, query_profiles::input_triples);
+  int check_profile(const char *query_path) {
+    int matched = 0;
+    if (_my_rank == MASTER_RANK) {
+      load_query_graph(query_path, query_vertexes);
+      query_profiles::Preview preview;
+      if (query_vertexes.size() == 1) query_profiles::lookup(query_vertexes.front(), 0, &preview);
+      matched = preview.registered;
+      std::ostringstream modes;
+      for (int m : preview.modes) modes << (m == *preview.modes.begin() ? "" : ",") << edge_run::mode_names[m];
+      std::fprintf(stderr, "QUERY_PROFILE_CHECK key=%s matched=%d modes=%s registry=%s readable=%d",
+                   query_profiles::key.c_str(), matched, modes.str().c_str(), query_profiles::file.c_str(),
+                   static_cast<int>(std::ifstream(query_profiles::file).good()));
+      if (query_vertexes.size() == 1 && yago_match::identify(query_vertexes.front(), yago)
+          && yago.kind == yago_match::Kind::Q4)
+        std::fprintf(stderr, " variant=%s marriage=%d birthplace=%d name=%d",
+                     yago.reciprocal ? "reciprocal" : "directed", yago.link, yago.birth, yago.name);
+      std::fputc('\n', stderr);
     }
+    MPI_Bcast(&matched, 1, MPI_INT, MASTER_RANK, MPI_COMM_WORLD);
+    global_end_label = true;
+    return matched ? 0 : 1;
+  }
+
+  void collect_query_statistics() override {
+    query_profiles::collect(query_vertexes, data_edge_label_frequency, filter_input_edges ? &input_edges_read : nullptr);
+    if (q4_predicates && edge_run::stats) {
+      unsigned long long local = 0, total = 0;
+      for (const auto *v : vertexes) local += v->value.outAdjSize;
+      MPI_Reduce(&local, &total, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MASTER_RANK, MPI_COMM_WORLD);
+      if (_my_rank == MASTER_RANK)
+        std::printf("Q4_INPUT read=%llu predicate_records=%llu graph_triples=%llu pruning=%s\n",
+                    query_profiles::input_triples, query_profiles::retained_input_triples, total,
+                    reciprocal_input ? reciprocal_input->stage_name() : "predicates");
+    } else if (filter_input_edges && edge_run::stats && _my_rank == MASTER_RANK)
+      std::printf("GENERAL_INPUT read=%llu retained=%llu\n", query_profiles::input_triples,
+                  query_profiles::retained_input_triples);
   }
 
   bool compute_direct(FinalT &result) override {
@@ -143,10 +199,12 @@ public:
     int supported = query_vertexes.size() == 1 && rdf_dictionary_ids;
     if (supported && !general_direct) {
       if (edge_run::is_yago(mode)) {
-        supported = yago_shape && yago_match::accepts(yago.kind, mode);
+        supported = yago_shape && yago_match::accepts(yago, mode);
         if (supported) {
           yago.late_names = mode == edge_run::YagoCityFirst;
-          yago.incoming = yago.kind == yago_match::Kind::Q4 && plan_list_table.begin()->first == yago.other_center;
+          yago.incoming = yago.kind == yago_match::Kind::Q4 && !yago.reciprocal &&
+                          plan_list_table.begin()->first == yago.other_center;
+          yago.pair_once = mode == edge_run::YagoReciprocal;
           if (yago.kind == yago_match::Kind::Q2 &&
               query_profiles::query_predicates.at(yago.other_link) < query_profiles::query_predicates.at(yago.link))
             std::swap(yago.link, yago.other_link);
@@ -1051,7 +1109,7 @@ public:
       }
     }
 
-    if (filter_input_edges && !general_direct && !edge_run::selected_empty)
+    if (!runtime.hit && filter_input_edges && !general_direct && !edge_run::selected_empty)
       general_query::order_levels(order_list, root_to->id, query_profiles::query_predicates);
 
     // 生成查询计划
@@ -1138,8 +1196,8 @@ public:
           anchor = &edge;
           break;
         }
-        if ((runtime.rule == query_profiles::Subject || runtime.rule == query_profiles::Object) &&
-            edge.el == runtime.predicate) { anchor = &edge; break; }
+        if (query_profiles::has_anchor(runtime.rule) && edge.el == runtime.predicate &&
+            (runtime.rule != query_profiles::Reciprocal || edge.d == EdgeDirect::OUT)) { anchor = &edge; break; }
         if (!anchor || frequency(edge.el) < frequency(anchor->el)) anchor = &edge;
       }
       if (!anchor) throw logic_error("missing query anchor");

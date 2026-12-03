@@ -34,7 +34,7 @@ inline EdgeDirect link_direction(const Plan &p) {
 
 inline size_t required_outgoing(const Plan &p) {
   std::vector<int> channels{p.birth};
-  if (link_direction(p) == EdgeDirect::OUT) channels.push_back(p.link);
+  if (p.reciprocal || link_direction(p) == EdgeDirect::OUT) channels.push_back(p.link);
   if (p.kind == Kind::Q2) channels.push_back(p.other_link);
   if (!p.late_names) {
     channels.push_back(p.name);
@@ -49,11 +49,22 @@ inline bool read_center(const Plan &p, size_t min_out, Center &row) {
   edge_run::add(edge_run::CandidateRows);
   const auto direction = link_direction(p);
   if (static_cast<size_t>(row.vertex->value.outAdjSize) < min_out ||
-      (direction == EdgeDirect::IN && !row.vertex->value.inAdjSize)) return false;
+      ((p.reciprocal || direction == EdgeDirect::IN) && !row.vertex->value.inAdjSize)) return false;
   edge_run::add(edge_run::ListBuilds, p.kind == Kind::Q2 ? 3 : 2);
   edge_run::add(edge_run::ScanItems, adj.size());
+  int last_partner = -1;
+  EdgeDirect last_direction = EdgeDirect::OUT;
   for (const auto &e : adj) {
-    if (e.d == direction && e.el == p.link) row.links.push_back(e.id);
+    if (e.el == p.link) {
+      if (p.reciprocal) {
+        // Both direction entries for the same RDF term occur together in the
+        // link slice of the sorted adjacency, even for a self-marriage.
+        if (e.id == last_partner && e.d != last_direction && (!p.pair_once || row.vertex->id <= e.id))
+          row.links.push_back(e.id);
+        last_partner = e.id;
+        last_direction = e.d;
+      } else if (e.d == direction) row.links.push_back(e.id);
+    }
     if (e.d != EdgeDirect::OUT) continue;
     if (e.el == p.birth) row.births.push_back(e.id);
     if (p.kind == Kind::Q2 && e.el == p.other_link) row.other_links.push_back(e.id);
@@ -178,7 +189,9 @@ inline Count peer_factor(const Plan &p, const Center &row, const Peers &peers) {
       const auto &peer = peers.at(id);
       Word cities = 0;
       common_births(row.births, peer.births, [&](size_t) { ++cities; });
-      sum(factor, p.kind == Kind::Q4 ? product(cities, peer.names) : Count(cities));
+      Count term = p.kind == Kind::Q4 ? product(cities, peer.names) : Count(cities);
+      if (p.pair_once && id != row.vertex->id) term = product(term, 2);
+      sum(factor, term);
     }
   }
   return factor;
@@ -188,7 +201,10 @@ inline void record_center(edge_run::Footprint &facts, const Plan &p, const Cente
                           bool read_names) {
   int id = row.vertex->id;
   for (int city : row.births) facts.fact(id, EdgeDirect::OUT, p.birth, city);
-  for (int peer : row.links) facts.fact(id, link_direction(p), p.link, peer);
+  for (int peer : row.links) {
+    facts.fact(id, link_direction(p), p.link, peer);
+    if (p.reciprocal) facts.fact(id, reverse_direction(link_direction(p)), p.link, peer);
+  }
   for (int peer : row.other_links) facts.fact(id, EdgeDirect::OUT, p.other_link, peer);
   if (read_names)
     for (const auto &e : row.vertex->value.adj)

@@ -75,3 +75,15 @@ The regression uses a local-HDFS build and checks counts against a triple-patter
 ```bash
 python3 tests/general_queries.py "$PWD/app_gmatch/run" --mpiexec mpiexec --ranks 3
 ```
+
+## YAGO Q4 on the cluster
+
+The cluster's six-pattern Q4 requires both directed marriage triples, a shared birthplace, and an independent preferred name for each person. The registered `yago-reciprocal` mode counts a qualifying pair once and restores the two ordered bindings for different people. A self-edge contributes one orientation. The five-pattern Q4 uses `yago-fused` and also admits one-way marriages. [Cluster query](queries/yago2/variants/q4-reciprocal.rq) · [Five-pattern query](queries/yago2/4.rq)
+
+Check the HDFS query and the registry on rank 0 before loading the dataset. `matched=1 modes=yago-reciprocal` identifies the cluster variant in the shipped 12-rank, four-thread layout. The full run determines the scale match from the original input count.
+
+```bash
+mpiexec -l -f ~/hosts12 -n 12 ~/PSParQL-revise/app_gmatch/run_psparql.sh --check-profile /yago2/YAGO_Q4.txt 4
+```
+
+With `PSPARQL_STATS=1`, `Q4_INPUT` reports input records read, records retained by the three predicates, and distinct triples in the partitioned graph. The reciprocal plan can eliminate one-way marriages and pairs without a common city before partitioning. Each replicated key list is capped at 1 MiB. If a list exceeds the cap, the distributed matcher checks the remaining conditions. The load timer includes these reductions.

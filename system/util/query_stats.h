@@ -10,14 +10,15 @@
 namespace edge_run {
 enum Mode { Root, Solo, Endpoint, Random, Plain, Full, Residual, Reuse, Balanced, Auto,
             LocalStar, Pivot, PackedStar, ReducedPivot, YagoNamesFirst, YagoCityFirst,
-            YagoFused, YagoActor, ModeCount };
+            YagoFused, YagoActor, YagoReciprocal, ModeCount };
 static const char *const mode_names[] = {"root", "edge",     "endpoint", "random", "plain",
                                          "full", "residual", "reuse",    "balanced", "auto",
                                          "star", "pivot", "packed-star", "reduced-pivot",
-                                         "yago-names-first", "yago-city-first", "yago-fused", "yago-actor"};
+                                         "yago-names-first", "yago-city-first", "yago-fused", "yago-actor",
+                                         "yago-reciprocal"};
 static_assert(sizeof(mode_names) / sizeof(*mode_names) == ModeCount, "missing query mode name");
 inline bool is_pivot(Mode m) { return m == Pivot || m == ReducedPivot; }
-inline bool is_yago(Mode m) { return m >= YagoNamesFirst && m <= YagoActor; }
+inline bool is_yago(Mode m) { return m >= YagoNamesFirst && m <= YagoReciprocal; }
 inline bool is_direct(Mode m) { return m == LocalStar || m == PackedStar || is_pivot(m) || is_yago(m); }
 static Mode mode = Auto;
 static bool auto_root = false;
