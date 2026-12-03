@@ -139,11 +139,10 @@ public:
     }
   }
 
-  Profiler()
+  Profiler() : first_sync(true), prev(_num_workers)
   {
+    // progress_sync() may run as soon as the new thread starts.
     main_thread = thread(&Profiler::run, this);
-    prev.resize(_num_workers);
-    first_sync = true;
   }
 
   ~Profiler()

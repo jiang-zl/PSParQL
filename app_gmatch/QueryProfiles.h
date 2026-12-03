@@ -1,16 +1,19 @@
 #pragma once
 #include "GMatchSubgraph.h"
+#include "YagoPlan.h"
 #include "util/query_stats.h"
 #include <array>
 #include <cctype>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <tuple>
 #include <unistd.h>
 
 namespace query_profiles {
-enum Rule { General, Predicate, Constant, Subject, Object };
+enum Rule { General, Predicate, Constant, Subject, Object, Reciprocal };
+inline bool has_anchor(Rule rule) { return rule == Subject || rule == Object || rule == Reciprocal; }
 struct Policy {
   Rule rule = General;
   int mode = edge_run::Auto;
@@ -21,12 +24,14 @@ struct Policy {
 static bool enabled = false;
 static std::string key, file;
 static unsigned long long input_triples = 0;
+static unsigned long long retained_input_triples = 0;
 static std::map<int, unsigned long long> query_predicates;
+constexpr unsigned long long small_anchor = 64;
 
 // Collect input counts before the worker broadcasts its legacy frequency
 // tables.
 template <class Graphs, class Frequencies>
-void collect(const Graphs &graphs, const Frequencies &local) {
+void collect(const Graphs &graphs, const Frequencies &local, const unsigned long long *raw = nullptr) {
   if (!enabled && !edge_run::is_direct(edge_run::mode))
     return;
   query_predicates.clear();
@@ -34,10 +39,11 @@ void collect(const Graphs &graphs, const Frequencies &local) {
     for (auto *v : graph)
       for (const auto &e : v->value.adj)
         query_predicates.emplace(e.el, 0);
-  std::vector<unsigned long long> counts(1 + query_predicates.size(), 0);
+  std::vector<unsigned long long> counts(2 + query_predicates.size(), 0);
   for (const auto &e : local)
     counts[0] += e.second;
-  size_t i = 1;
+  counts[1] = raw ? *raw : counts[0];
+  size_t i = 2;
   for (const auto &p : query_predicates) {
     auto found = local.find(p.first);
     if (found != local.end())
@@ -46,8 +52,9 @@ void collect(const Graphs &graphs, const Frequencies &local) {
   }
   MPI_Allreduce(MPI_IN_PLACE, counts.data(), counts.size(),
                 MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-  input_triples = counts[0];
-  i = 1;
+  retained_input_triples = counts[0];
+  input_triples = counts[1]; // Registry scale refers to the complete input.
+  i = 2;
   for (auto &p : query_predicates)
     p.second = counts[i++];
 }
@@ -174,9 +181,14 @@ inline Shape describe(const std::vector<GMatchVertex *> &graph) {
   return shape;
 }
 
+struct Preview {
+  bool registered = false, may_use_yago = false;
+  std::set<int> modes;
+};
+
 inline Policy lookup(const std::vector<GMatchVertex *> &graph,
-                     unsigned long long triples, bool *may_use_yago = nullptr) {
-  if (may_use_yago) *may_use_yago = false;
+                     unsigned long long triples, Preview *preview = nullptr) {
+  if (preview) *preview = {};
   if (key.empty())
     return {};
   std::ifstream input(file);
@@ -188,7 +200,7 @@ inline Policy lookup(const std::vector<GMatchVertex *> &graph,
   static const std::map<std::string, Rule> rules = {{"predicate", Predicate},
                                                     {"constant", Constant},
                                                     {"subject", Subject},
-                                                    {"object", Object}};
+                                                    {"object", Object}, {"reciprocal", Reciprocal}};
   auto shape = describe(graph);
   Policy family;
   bool have_layout = false;
@@ -217,7 +229,12 @@ inline Policy lookup(const std::vector<GMatchVertex *> &graph,
     if (m == edge_run::ModeCount)
       continue;
     Rule anchor_rule = rules.at(rule);
-    if (anchor_rule == Subject || anchor_rule == Object) {
+    if (anchor_rule == Reciprocal) {
+      yago_match::Plan q4;
+      if (!yago_match::identify(graph, q4) || !q4.reciprocal) continue;
+      if (registered == pattern ? predicate != q4.link : shape.predicates.at(q4.link) != marked) continue;
+      predicate = q4.link;
+    } else if (anchor_rule == Subject || anchor_rule == Object) {
       if (registered != pattern) {
         // Resolve the old predicate ID from its actual role in the new
         // encoding. For structurally interchangeable edges, prefer the rarer
@@ -225,7 +242,7 @@ inline Policy lookup(const std::vector<GMatchVertex *> &graph,
         std::pair<unsigned long long, int> best{~0ULL, 0};
         for (const auto &item : shape.predicates) {
           if (item.second == marked && shape.occurrences.at(item.first) == 1)
-            best = std::min(best, std::make_pair(may_use_yago ? 0ULL : query_predicates.at(item.first),
+            best = std::min(best, std::make_pair(preview ? 0ULL : query_predicates.at(item.first),
                                                  item.first));
         }
         if (best.first == ~0ULL) continue;
@@ -235,15 +252,19 @@ inline Policy lookup(const std::vector<GMatchVertex *> &graph,
       if (count == shape.occurrences.end() || count->second != 1)
         continue;
     }
-    if (may_use_yago) {
+    if (preview) {
       // During input loading the triple count is still unknown. Keep the
       // sparse index if a selectable scale on the preferred layout uses it.
+      preview->registered = true;
       if (same_layout && !have_layout) {
         have_layout = true;
-        *may_use_yago = false;
+        preview->may_use_yago = false;
+        preview->modes.clear();
       }
-      if (same_layout || !have_layout)
-        *may_use_yago |= edge_run::is_yago(static_cast<edge_run::Mode>(m));
+      if (same_layout || !have_layout) {
+        preview->may_use_yago |= edge_run::is_yago(static_cast<edge_run::Mode>(m));
+        preview->modes.insert(m);
+      }
       continue;
     }
     Policy p;
@@ -282,14 +303,22 @@ inline Policy select(const std::vector<GMatchVertex *> &graph, bool single) {
   return p;
 }
 
+struct FixedAnchor {
+  bool found = false;
+  int predicate = 0;
+  EdgeDirect direction = EdgeDirect::OUT;
+  unsigned long long degree = 0;
+};
+
 template <class Table, class Local, class Frequency>
-void choose_anchor(const Policy &p, const std::vector<GMatchVertex *> &graph,
+FixedAnchor choose_anchor(const Policy &p, const std::vector<GMatchVertex *> &graph,
                    Table &query, const Local &local, const Frequency &frequency,
                    bool single, GMatchVertex *&first, GMatchVertex *&second) {
-  if (p.rule == Subject || p.rule == Object) {
+  if (has_anchor(p.rule)) {
     for (auto *v : graph)
       for (const auto &e : v->value.adj)
-        if (e.d == EdgeDirect::OUT && e.el == p.predicate) {
+        if (e.d == EdgeDirect::OUT && e.el == p.predicate &&
+            (p.rule != Reciprocal || v->id < e.id)) {
           first = v;
           second = query.find(e.id)->second;
           if (p.rule == Object)
@@ -341,16 +370,26 @@ void choose_anchor(const Policy &p, const std::vector<GMatchVertex *> &graph,
     if (winner != directions.size()) {
       first = query.find(std::get<0>(directions[winner]))->second;
       second = query.find(std::get<1>(directions[winner]))->second;
-      if (best <= 64)
+      if (best <= small_anchor)
         edge_run::mode = edge_run::Endpoint;
+      FixedAnchor anchor;
+      anchor.found = true;
+      anchor.predicate = std::get<2>(directions[winner]);
+      anchor.direction = static_cast<EdgeDirect>(std::get<3>(directions[winner]));
+      anchor.degree = best;
+      return anchor;
     }
   }
+  return {};
+}
+
+inline void report(const Policy &p, const GMatchVertex &first, const GMatchVertex &second) {
   if (_my_rank == 0)
     std::fprintf(
         stderr,
         "QUERY_PROFILE %s mode=%s batch=%d first=%d second=%d ranks=%d threads=%d source=%s\n",
-        p.hit ? key.c_str() : "general", edge_run::mode_names[edge_run::mode],
-        edge_run::batch, first->id, second->id, _num_workers, num_compers,
+        p.hit ? key.c_str() : "general", edge_run::selected_empty ? "empty" : edge_run::mode_names[edge_run::mode],
+        edge_run::batch, first.id, second.id, _num_workers, num_compers,
         p.hit == 1   ? "calibrated"
         : p.hit == 2 ? "family"
                      : "general");

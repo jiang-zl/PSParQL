@@ -141,6 +141,7 @@ inline Word evaluate(const local_star::Plan &plan, const std::vector<GMatchVerte
   pivot_match::Count total;
   for (const auto *v : candidates) {
     if (deduplicate && (!v || !assigned.insert(v->id).second)) continue;
+    if (plan.center >= 0 && v->id != plan.center) continue;
     if (!pivot_match::project(*v, schema, projected.lists)) continue;
     write_row(v->id, projected, packet);
     offsets.push_back(packet.size());

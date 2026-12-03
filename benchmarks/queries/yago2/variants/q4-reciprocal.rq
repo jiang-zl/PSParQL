@@ -1,0 +1,9 @@
+PREFIX y: <http://yago-knowledge.org/resource/>
+SELECT ?name1 ?name2 WHERE {
+    ?p1 y:hasPreferredName ?name1 .
+    ?p2 y:hasPreferredName ?name2 .
+    ?p1 y:isMarriedTo ?p2 .
+    ?p2 y:isMarriedTo ?p1 .
+    ?p1 y:wasBornIn ?city .
+    ?p2 y:wasBornIn ?city .
+}

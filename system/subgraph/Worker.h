@@ -92,6 +92,9 @@ public:
   VTable local_table; // key-value store of my vertex
   bool rdf_dictionary_ids = true;
   int loaded_graph_files = 0;
+  bool filter_input_edges = false;
+  bool defer_input_rows = false;
+  unsigned long long input_edges_read = 0;
   bool collect_start_ids = false;
   EdgeLabel start_predicate = 0, second_start_predicate = 0;
 
@@ -135,7 +138,7 @@ public:
   /**
    * 数据图中各个边标签出现的频率
    */
-  hash_map<Label, int> data_edge_label_frequency;
+  hash_map<Label, unsigned long long> data_edge_label_frequency;
 
 
   /**
@@ -308,10 +311,6 @@ public:
   void load_graph(const char *inpath, VertexVec &vVec)
   {
     ++loaded_graph_files;
-    TrimmerT *trimmer = NULL;
-    if (global_trimmer != NULL)
-      trimmer = (TrimmerT *)global_trimmer;
-    //------
     hdfsFS fs = getHdfsFS();
     hdfsFile in = getRHandle(inpath, fs);
     LineReader reader(fs, in);
@@ -325,18 +324,7 @@ public:
         break;
     }
 
-    if (!recorder.empty())
-    {
-      for (const auto &kv : recorder)
-      {
-        VertexT *v = kv.second;
-        // if (trimmer)
-        // trimmer->trim(*v);
-        finalize_adjacency(*v);
-        vVec.push_back(v);
-        data_vertex_label_frequency[v->value.l]++; // 相应数据点标签频率加 1
-      }
-    }
+    append_input_rows(recorder, vVec);
 
     hdfsCloseFile(fs, in);
     hdfsDisconnect(fs);
@@ -366,19 +354,29 @@ public:
                                  QueryPlanVertexVecList &plan_list, hash_map<KeyT, QueryPlanVertex> &query_plan_vertex_table,
                                  vector<int> &query_vertex_tag_list, bool &query_last, EdgeVector &edge_vec) = 0;
 
+  VertexT *input_row(hash_map<VertexID, VertexT *> &recorder, VertexID id, Label label) {
+    auto &row = recorder[id];
+    if (!row) {
+      row = new VertexT;
+      row->id = id;
+      row->value.l = label;
+    }
+    return row;
+  }
+
+  void append_input_rows(VTable &recorder, VertexVec &rows) {
+    for (const auto &kv : recorder) {
+      auto *v = kv.second;
+      finalize_adjacency(*v);
+      rows.push_back(v);
+      ++data_vertex_label_frequency[v->value.l];
+    }
+  }
+
   void updateInEdgeVertex(hash_map<VertexID, VertexT *> &recorder,
                           VertexID inId, Label inVL, EdgeLabel inEL, const VertexT *outV)
   {
-    VertexT *inV = nullptr;
-    if (recorder.find(inId) == recorder.end())
-    {
-      inV = new VertexT;
-      inV->id = inId;
-      inV->value.l = inVL;
-      recorder[inId] = inV;
-    }
-    else
-      inV = recorder[inId];
+    VertexT *inV = input_row(recorder, inId, inVL);
 
     vector<AdjItem> &nbs = inV->value.adj;
     AdjItem temp;
@@ -399,18 +397,10 @@ public:
     pch = strtok(NULL, " \t\r");
     int vl = atoi(pch);
 
-    VertexT *v = nullptr;
-    if (recorder.find(id) == recorder.end())
-    {
-      v = new VertexT;
-      v->id = id;
-      v->value.l = vl;
-      recorder[id] = v;
-    }
-    else
-      v = recorder[id];
-
-    vector<AdjItem> &nbs = v->value.adj;
+    const bool project = isDataGraph && filter_input_edges;
+    // Only materialize endpoints of retained triples on the projected path.
+    // The normal graph reader also accepts rows for isolated vertices.
+    VertexT *v = project ? nullptr : input_row(recorder, id, vl);
     AdjItem temp;
     while ((pch = strtok(NULL, " \t\r")) != NULL)
     {
@@ -420,20 +410,29 @@ public:
       pch = strtok(NULL, " \t\r");
       temp.el = atoi(pch);      // 边-标签为 int 类型
       temp.d = EdgeDirect::OUT; // 每一行的邻接点，都是出边终点：temp.id是v的出边终点
-      nbs.push_back(temp);
-
-      v->value.outAdjSize++;
-
-      // 对应每一个邻接点，当前节点又是它的入边终点：v是temp.id的入边终点
-      updateInEdgeVertex(recorder, temp.id, temp.l, temp.el, v);
-
+      if (project) {
+        ++input_edges_read;
+        if (!keep_input_edge(vl, temp, id == temp.id)) continue;
+      }
       if (isDataGraph)
       {
         data_edge_label_frequency[temp.el]++;
+        if (defer_input_rows) {
+          stage_input_edge(id, vl, temp);
+          continue;
+        }
         if (collect_start_ids && (temp.el == start_predicate || temp.el == second_start_predicate))
           remember_start_edge(id, temp.el, temp.id);
       }
+      if (!v) v = input_row(recorder, id, vl);
+      append_input_edge(recorder, v, temp);
     }
+  }
+
+  void append_input_edge(VTable &recorder, VertexT *source, const AdjItem &edge) {
+    source->value.adj.push_back(edge);
+    ++source->value.outAdjSize;
+    updateInEdgeVertex(recorder, edge.id, edge.l, edge.el, source);
   }
 
   /**
@@ -1243,6 +1242,9 @@ public:
   //=======================================================
   // program entry point
   virtual void prepare_start_index() {}
+  virtual bool keep_input_edge(Label, const AdjItem &, bool) const { return true; }
+  virtual void stage_input_edge(VertexID, Label, const AdjItem &) {}
+  virtual void finish_staged_input() {}
   virtual void remember_start_edge(VertexID, EdgeLabel, VertexID) {}
   virtual void collect_query_statistics() {}
   virtual void prepare_seed_tasks() {}
@@ -1316,6 +1318,7 @@ public:
     // 各个 worker 读完数据后再对数据进行分区
     // send vertices according to hash_id (reduce)
     //  vertexes 是当前 worker 读取的顶点，因为读取到的顶点不一定是分区到当前 worker ，因此通过 sync_graph 操作将顶点进行分区并发送给相应的分区（即 worker）
+    if (defer_input_rows) finish_staged_input();
     sync_graph(vertexes); // 作用，数据归位，将根据顶点 id 的哈希值进行分区，然后将顶点数据发给其真正应该所处的 worker
     collect_query_statistics();
     // The map deserializer inserts entries. A broadcast must replace prior

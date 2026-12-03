@@ -63,3 +63,27 @@ The standalone `tests/edge_task_roundtrip.cpp` verifies both the in-memory MPI
 serialization format and checkpoint-file format on a partially expanded task
 containing parallel projection lists and an empty list. Compile with the same
 project include paths and MPI compiler as the matcher and pass a temp file path.
+
+## Unregistered queries
+
+Run `run DATA QUERY THREADS` to let PSParQL plan a connected, fixed-predicate basic graph pattern. A `source=general` message identifies this path. During loading, each process retains a triple if it satisfies the predicate, fixed endpoints and repeated-variable requirements of at least one query edge. With `PSPARQL_STATS=1`, `GENERAL_INPUT read=… retained=…` counts input triples before deduplication across files.
+
+The planner compares predicate frequencies and the matching in- or out-degree at query constants. On an RDF dictionary graph, a star is counted at its center. Each distinct direction and predicate is tallied once per scanned center in `list_builds`. An eligible two-level pattern counts independent branches at their owner or prunes linked branches before routing. Other patterns retain the starting edge and prioritize constrained roles within each breadth-first level. Small starts use endpoint grouping. Larger starts use the first-window estimate to choose between reuse grouping and root tasks. A required relation with zero candidates ends the query immediately. The `selected` field in `PSPARQL_METRICS` gives the executed mode.
+
+The regression uses a local-HDFS build and checks counts against a triple-pattern join. It includes split input, duplicate triples, fixed and variable centers, a cycle, a long chain, and a misleading benchmark filename. A six-edge chain with 128 starting edges sharing one endpoint yields 32,768 rows with either 128 separate tasks or one reuse group.
+
+```bash
+python3 tests/general_queries.py "$PWD/app_gmatch/run" --mpiexec mpiexec --ranks 3
+```
+
+## YAGO Q4 on the cluster
+
+The cluster's six-pattern Q4 requires both directed marriage triples, a shared birthplace, and an independent preferred name for each person. The registered `yago-reciprocal` mode counts a qualifying pair once and restores the two ordered bindings for different people. A self-edge contributes one orientation. The five-pattern Q4 uses `yago-fused` and also admits one-way marriages. [Cluster query](queries/yago2/variants/q4-reciprocal.rq) · [Five-pattern query](queries/yago2/4.rq)
+
+Check the HDFS query and the registry on rank 0 before loading the dataset. `matched=1 modes=yago-reciprocal` identifies the cluster variant in the shipped 12-rank, four-thread layout. The full run determines the scale match from the original input count.
+
+```bash
+mpiexec -l -f ~/hosts12 -n 12 ~/PSParQL-revise/app_gmatch/run_psparql.sh --check-profile /yago2/YAGO_Q4.txt 4
+```
+
+With `PSPARQL_STATS=1`, `Q4_INPUT` reports input records read, records retained by the three predicates, and distinct triples in the partitioned graph. The reciprocal plan can eliminate one-way marriages and pairs without a common city before partitioning. Each replicated key list is capped at 1 MiB. If a list exceeds the cap, the distributed matcher checks the remaining conditions. The load timer includes these reductions.

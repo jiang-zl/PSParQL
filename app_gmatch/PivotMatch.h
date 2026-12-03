@@ -127,7 +127,8 @@ inline void compile_components(Plan &p) {
   }
 }
 
-inline bool compile(const std::vector<GMatchVertex *> &graph, int preferred_center, Plan &plan) {
+inline bool compile(const std::vector<GMatchVertex *> &graph, int preferred_center, Plan &plan,
+                    const std::set<int> &allowed_centers = {}) {
 #ifdef PSPARQL_TRACE_BINDINGS
   // The full-binding matcher handles traces. This operator factorizes counts.
   return false;
@@ -152,7 +153,8 @@ inline bool compile(const std::vector<GMatchVertex *> &graph, int preferred_cent
   const GMatchVertex *pivot = nullptr;
   for (const auto &item : q) {
     const auto *v = item.second;
-    if (v->id >= 0 || !eligible(*v, q)) continue;
+    if (v->id >= 0 || (!allowed_centers.empty() && !allowed_centers.count(v->id)) || !eligible(*v, q))
+      continue;
     if (v->id == preferred_center) { pivot = v; break; }
     if (!pivot || v->value.adj.size() > pivot->value.adj.size()) pivot = v;
   }

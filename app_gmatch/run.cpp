@@ -27,12 +27,27 @@
 int main(int argc, char *argv[])
 {
     init_worker(&argc, &argv);
-    if (argc < 4 || argc > 6 || atoi(argv[3]) < 1) {
-        if (!_my_rank) fprintf(stderr, "usage: run DATA QUERY THREADS [root|edge|endpoint|random|balanced|plain|full|residual|reuse|auto|star|pivot|packed-star|reduced-pivot|yago-names-first|yago-city-first|yago-fused|yago-actor] [batch size 1..4096]\n");
+    const bool check_profile = argc > 1 && !std::strcmp(argv[1], "--check-profile");
+    if (argc < 4 || argc > 6 || (check_profile && argc != 4) || atoi(argv[3]) < 1) {
+        if (!_my_rank) {
+            std::fprintf(stderr, "usage: run DATA QUERY THREADS [MODE] [batch size 1..4096]\n"
+                                 "       run --check-profile QUERY THREADS\nModes:");
+            for (const char *name : edge_run::mode_names) std::fprintf(stderr, " %s", name);
+            std::fputc('\n', stderr);
+        }
         worker_finalize();
         return 2;
     }
     if (argc == 4) query_profiles::start(argv[0], argv[2]);
+    if (check_profile) {
+        int status;
+        {
+            GMatchWorker worker(atoi(argv[3]));
+            status = worker.check_profile(argv[2]);
+        }
+        worker_finalize();
+        return status;
+    }
     if (!edge_run::read_grouping_control(argc == 4)) {
         worker_finalize();
         return 2;

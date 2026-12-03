@@ -15,12 +15,14 @@ struct Plan {
   int center = 0, other_center = 0;
   int link = 0, other_link = 0, birth = 0, name = 0, other_name = 0;
   bool incoming = false, late_names = false;
+  bool reciprocal = false, pair_once = false;
 };
 
-inline bool accepts(Kind kind, edge_run::Mode mode) {
-  switch (kind) {
+inline bool accepts(const Plan &plan, edge_run::Mode mode) {
+  switch (plan.kind) {
     case Kind::Q1: return mode == edge_run::YagoNamesFirst || mode == edge_run::YagoCityFirst;
-    case Kind::Q2: case Kind::Q4: return mode == edge_run::YagoFused;
+    case Kind::Q2: return mode == edge_run::YagoFused;
+    case Kind::Q4: return mode == edge_run::YagoFused || (plan.reciprocal && mode == edge_run::YagoReciprocal);
     case Kind::Q3: return mode == edge_run::YagoActor;
   }
   return false;
@@ -37,7 +39,8 @@ inline const std::vector<Pattern> &patterns() {
     {Kind::Q2, 6, {{0,Link,1}, {0,Birth,2}, {1,Birth,2}, {0,Name,3}, {0,OtherName,4},
                    {0,OtherLink,5}, {5,Birth,2}}},
     {Kind::Q3, 5, {{0,Link,1}, {3,Link,1}, {0,Name,2}, {3,Name,4}}},
-    {Kind::Q4, 5, {{0,Link,1}, {0,Birth,2}, {1,Birth,2}, {0,Name,3}, {1,Name,4}}}
+    {Kind::Q4, 5, {{0,Link,1}, {0,Birth,2}, {1,Birth,2}, {0,Name,3}, {1,Name,4}}},
+    {Kind::Q4, 5, {{0,Link,1}, {1,Link,0}, {0,Birth,2}, {1,Birth,2}, {0,Name,3}, {1,Name,4}}}
   };
   return all;
 }
@@ -59,6 +62,7 @@ inline bool match(const Pattern &pattern, const std::vector<int> &slots, const A
     }
   }
   plan.kind = pattern.kind;
+  plan.reciprocal = pattern.kind == Kind::Q4 && edges.count({slots[1], slots[0]});
   plan.center = slots[0];
   plan.other_center = slots[1]; // Object of the social link when running Q4 backwards.
   plan.link = predicates[Link];
@@ -69,10 +73,7 @@ inline bool match(const Pattern &pattern, const std::vector<int> &slots, const A
   return true;
 }
 
-inline bool compile(const std::vector<GMatchVertex *> &graph, Plan &plan) {
-#ifdef PSPARQL_TRACE_BINDINGS
-  return false; // Detailed bindings are produced by the general matcher.
-#endif
+inline bool identify(const std::vector<GMatchVertex *> &graph, Plan &plan) {
   if (graph.size() != 5 && graph.size() != 6) return false;
   std::vector<int> slots;
   ArcMap forward, reverse;
@@ -97,5 +98,13 @@ inline bool compile(const std::vector<GMatchVertex *> &graph, Plan &plan) {
     } while (std::next_permutation(slots.begin(), slots.end()));
   }
   return false;
+}
+
+inline bool compile(const std::vector<GMatchVertex *> &graph, Plan &plan) {
+#ifdef PSPARQL_TRACE_BINDINGS
+  return false; // Detailed bindings are produced by the general matcher.
+#else
+  return identify(graph, plan);
+#endif
 }
 } // namespace yago_match
