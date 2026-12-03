@@ -63,3 +63,15 @@ The standalone `tests/edge_task_roundtrip.cpp` verifies both the in-memory MPI
 serialization format and checkpoint-file format on a partially expanded task
 containing parallel projection lists and an empty list. Compile with the same
 project include paths and MPI compiler as the matcher and pass a temp file path.
+
+## Unregistered queries
+
+Run `run DATA QUERY THREADS` to let PSParQL plan a connected, fixed-predicate basic graph pattern. A `source=general` message identifies this path. During loading, each process retains a triple if it satisfies the predicate, fixed endpoints and repeated-variable requirements of at least one query edge. With `PSPARQL_STATS=1`, `GENERAL_INPUT read=… retained=…` counts input triples before deduplication across files.
+
+The planner compares predicate frequencies and the matching in- or out-degree at query constants. On an RDF dictionary graph, a star is counted at its center. Each distinct direction and predicate is tallied once per scanned center in `list_builds`. An eligible two-level pattern counts independent branches at their owner or prunes linked branches before routing. Other patterns retain the starting edge and prioritize constrained roles within each breadth-first level. Small starts use endpoint grouping. Larger starts use the first-window estimate to choose between reuse grouping and root tasks. A required relation with zero candidates ends the query immediately. The `selected` field in `PSPARQL_METRICS` gives the executed mode.
+
+The regression uses a local-HDFS build and checks counts against a triple-pattern join. It includes split input, duplicate triples, fixed and variable centers, a cycle, a long chain, and a misleading benchmark filename. A six-edge chain with 128 starting edges sharing one endpoint yields 32,768 rows with either 128 separate tasks or one reuse group.
+
+```bash
+python3 tests/general_queries.py "$PWD/app_gmatch/run" --mpiexec mpiexec --ranks 3
+```

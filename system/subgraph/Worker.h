@@ -92,6 +92,8 @@ public:
   VTable local_table; // key-value store of my vertex
   bool rdf_dictionary_ids = true;
   int loaded_graph_files = 0;
+  bool filter_input_edges = false;
+  unsigned long long input_edges_read = 0;
   bool collect_start_ids = false;
   EdgeLabel start_predicate = 0, second_start_predicate = 0;
 
@@ -135,7 +137,7 @@ public:
   /**
    * 数据图中各个边标签出现的频率
    */
-  hash_map<Label, int> data_edge_label_frequency;
+  hash_map<Label, unsigned long long> data_edge_label_frequency;
 
 
   /**
@@ -366,19 +368,20 @@ public:
                                  QueryPlanVertexVecList &plan_list, hash_map<KeyT, QueryPlanVertex> &query_plan_vertex_table,
                                  vector<int> &query_vertex_tag_list, bool &query_last, EdgeVector &edge_vec) = 0;
 
+  VertexT *input_row(hash_map<VertexID, VertexT *> &recorder, VertexID id, Label label) {
+    auto &row = recorder[id];
+    if (!row) {
+      row = new VertexT;
+      row->id = id;
+      row->value.l = label;
+    }
+    return row;
+  }
+
   void updateInEdgeVertex(hash_map<VertexID, VertexT *> &recorder,
                           VertexID inId, Label inVL, EdgeLabel inEL, const VertexT *outV)
   {
-    VertexT *inV = nullptr;
-    if (recorder.find(inId) == recorder.end())
-    {
-      inV = new VertexT;
-      inV->id = inId;
-      inV->value.l = inVL;
-      recorder[inId] = inV;
-    }
-    else
-      inV = recorder[inId];
+    VertexT *inV = input_row(recorder, inId, inVL);
 
     vector<AdjItem> &nbs = inV->value.adj;
     AdjItem temp;
@@ -399,18 +402,10 @@ public:
     pch = strtok(NULL, " \t\r");
     int vl = atoi(pch);
 
-    VertexT *v = nullptr;
-    if (recorder.find(id) == recorder.end())
-    {
-      v = new VertexT;
-      v->id = id;
-      v->value.l = vl;
-      recorder[id] = v;
-    }
-    else
-      v = recorder[id];
-
-    vector<AdjItem> &nbs = v->value.adj;
+    const bool project = isDataGraph && filter_input_edges;
+    // Only materialize endpoints of retained triples on the projected path.
+    // The normal graph reader also accepts rows for isolated vertices.
+    VertexT *v = project ? nullptr : input_row(recorder, id, vl);
     AdjItem temp;
     while ((pch = strtok(NULL, " \t\r")) != NULL)
     {
@@ -420,7 +415,12 @@ public:
       pch = strtok(NULL, " \t\r");
       temp.el = atoi(pch);      // 边-标签为 int 类型
       temp.d = EdgeDirect::OUT; // 每一行的邻接点，都是出边终点：temp.id是v的出边终点
-      nbs.push_back(temp);
+      if (project) {
+        ++input_edges_read;
+        if (!keep_input_edge(vl, temp, id == temp.id)) continue;
+        if (!v) v = input_row(recorder, id, vl);
+      }
+      v->value.adj.push_back(temp);
 
       v->value.outAdjSize++;
 
@@ -1243,6 +1243,7 @@ public:
   //=======================================================
   // program entry point
   virtual void prepare_start_index() {}
+  virtual bool keep_input_edge(Label, const AdjItem &, bool) const { return true; }
   virtual void remember_start_edge(VertexID, EdgeLabel, VertexID) {}
   virtual void collect_query_statistics() {}
   virtual void prepare_seed_tasks() {}

@@ -21,6 +21,7 @@ inline bool is_yago(Mode m) { return m >= YagoNamesFirst && m <= YagoActor; }
 inline bool is_direct(Mode m) { return m == LocalStar || m == PackedStar || is_pivot(m) || is_yago(m); }
 static Mode mode = Auto;
 static bool auto_root = false;
+static bool selected_empty = false;
 static int batch = 4096;
 static bool stats = false;
 static bool footprints = false;
@@ -89,7 +90,7 @@ inline void report(int rank) {
     MPI_Reduce(peaks, global_peaks, 2, MPI_UNSIGNED_LONG_LONG, MPI_MAX, 0, MPI_COMM_WORLD);
   if (rank == 0) {
     printf("PSPARQL_METRICS mode=%s selected=%s", auto_root ? "auto" : mode_names[mode],
-           mode == Auto ? "reuse" : mode_names[mode]);
+           selected_empty ? "empty" : (mode == Auto ? "reuse" : mode_names[mode]));
     for (int i = 0; i < Metrics; ++i)
       printf(" %s=%llu", names[i], sum[i]);
     if (footprints)

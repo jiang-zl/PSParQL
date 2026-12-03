@@ -14,6 +14,11 @@ inline const std::vector<GMatchVertex *> &candidates(const GMatchVertex &role, c
                                                      const std::vector<GMatchVertex *> &vertices,
                                                      std::vector<GMatchVertex *> &posting) {
   posting.clear();
+  if (role.id >= 0) {
+    auto row = local.find(role.id);
+    if (row != local.end()) posting.push_back(row->second);
+    return posting;
+  }
   std::vector<AdjItem> fixed;
   for (const auto &edge : role.value.adj)
     if (edge.l >= 0) fixed.push_back(edge);

@@ -11,6 +11,7 @@
 #include "PivotMatch.h"
 #include "PackedStar.h"
 #include "YagoCount.h"
+#include "GeneralQuery.h"
 #include <limits>
 #include <unordered_set>
 
@@ -19,25 +20,69 @@ class GMatchWorker : public Worker<GMatchComper>
   yago_match::Plan yago;
   bool yago_shape = false;
   std::unordered_set<int> first_starts, second_starts;
+  general_query::InputFilter general_filter;
+  local_star::Plan star;
+  pivot_match::Plan pivot;
+  bool general_direct = false;
 
   void prepare_start_index() override {
-    if (query_vertexes.size() != 1 || edge_run::control_mode >= 0) return;
-    if (!edge_run::is_yago(edge_run::mode) &&
-        !(query_profiles::enabled && query_profiles::key.compare(0, 6, "YAGO_Q") == 0)) return;
+    if (query_vertexes.size() != 1) return;
+    if (query_profiles::enabled) {
+      int options[2]{};
+      if (!query_profiles::key.empty()) {
+        if (_my_rank == MASTER_RANK) {
+          query_profiles::Preview preview;
+          query_profiles::lookup(query_vertexes.front(), 0, &preview);
+          options[0] = preview.registered;
+          options[1] = preview.may_use_yago;
+        }
+        MPI_Bcast(options, 2, MPI_INT, MASTER_RANK, MPI_COMM_WORLD);
+      }
+      if (!options[0]) filter_input_edges = general_filter.compile(query_vertexes.front());
+      if (!options[1] || edge_run::control_mode >= 0) return;
+    } else if (!edge_run::is_yago(edge_run::mode)) return;
     yago_shape = yago_match::compile(query_vertexes.front(), yago);
     if (!yago_shape) return;
-    int wanted = yago_match::accepts(yago.kind, edge_run::mode);
-    if (query_profiles::enabled) {
-      if (_my_rank == MASTER_RANK) {
-        bool possible = false;
-        query_profiles::lookup(query_vertexes.front(), 0, &possible);
-        wanted = possible;
-      }
-      MPI_Bcast(&wanted, 1, MPI_INT, MASTER_RANK, MPI_COMM_WORLD);
-    }
-    collect_start_ids = wanted;
+    collect_start_ids = query_profiles::enabled || yago_match::accepts(yago.kind, edge_run::mode);
     start_predicate = yago.link;
     second_start_predicate = yago.kind == yago_match::Kind::Q2 ? yago.other_link : yago.link;
+  }
+
+  bool keep_input_edge(Label subject, const AdjItem &edge, bool self) const override {
+    return general_filter.accepts(subject, edge, self);
+  }
+
+  void choose_general_operator(const VertexVec &graph, const GMatchVertex &first, const GMatchVertex &second,
+                               const query_profiles::FixedAnchor &anchor) {
+    if (!filter_input_edges || edge_run::control_mode >= 0) return;
+    for (const auto &p : query_profiles::query_predicates) {
+      if (!p.second) { edge_run::selected_empty = true; return; }
+    }
+    int dictionary = rdf_dictionary_ids;
+    MPI_Allreduce(MPI_IN_PLACE, &dictionary, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if (!dictionary) return;
+    if (anchor.found && !anchor.degree) { edge_run::selected_empty = true; return; }
+    if (local_star::compile(graph, star)) {
+      edge_run::mode = edge_run::LocalStar;
+      general_direct = true;
+      return;
+    }
+    // Keep the selective starting edge. Of its two ends, prefer a variable
+    // that can enforce more of the remaining constraints from its own row.
+    const bool prefer_second = first.id >= 0 || (second.id < 0 && second.value.adj.size() > first.value.adj.size());
+    const auto &preferred = prefer_second ? second : first;
+    if (pivot_match::compile(graph, preferred.id, pivot, {first.id, second.id})) {
+      // Independent branches can be counted where their center already
+      // resides. When branches constrain one another, prune them before routing.
+      const bool linked = std::any_of(pivot.components.begin(), pivot.components.end(),
+                                      [](const pivot_match::Component &c) { return c.order.size() > 1; });
+      edge_run::mode = linked ? edge_run::ReducedPivot : edge_run::Pivot;
+      general_direct = true;
+      return;
+    }
+    for (const auto &e : first.value.adj)
+      if (e.id == second.id && query_profiles::query_predicates.at(e.el) <= query_profiles::small_anchor)
+        edge_run::mode = edge_run::Endpoint;
   }
 
   void remember_start_edge(VertexID subject, EdgeLabel predicate, VertexID object) override {
@@ -75,19 +120,28 @@ public:
 
   void collect_query_statistics() override {
     query_profiles::collect(query_vertexes, data_edge_label_frequency);
+    if (filter_input_edges && edge_run::stats) {
+      unsigned long long raw = 0;
+      MPI_Reduce(&input_edges_read, &raw, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MASTER_RANK, MPI_COMM_WORLD);
+      if (_my_rank == MASTER_RANK)
+        std::printf("GENERAL_INPUT read=%llu retained=%llu\n", raw, query_profiles::input_triples);
+    }
   }
 
   bool compute_direct(FinalT &result) override {
     const auto mode = edge_run::mode;
+    if (edge_run::selected_empty) {
+      result[plan_list_table.begin()->first] = 0;
+      if (_my_rank == MASTER_RANK) std::puts("QUERY_EXECUTION mode=empty");
+      return true;
+    }
     if (!edge_run::is_direct(mode)) return false;
     if (query_vertexes.size() == 1 && plan_list_table.begin()->second.size() != query_vertexes.front().size()) {
       if (_my_rank == MASTER_RANK) std::fprintf(stderr, "Direct query execution requires a connected query graph\n");
       MPI_Abort(MPI_COMM_WORLD, 2);
     }
-    local_star::Plan star;
-    pivot_match::Plan pivot;
     int supported = query_vertexes.size() == 1 && rdf_dictionary_ids;
-    if (supported) {
+    if (supported && !general_direct) {
       if (edge_run::is_yago(mode)) {
         supported = yago_shape && yago_match::accepts(yago.kind, mode);
         if (supported) {
@@ -923,9 +977,13 @@ public:
       }
     }
 
-    if (query_profiles::enabled && root_from && root_to)
-      query_profiles::choose_anchor(runtime, vec, query_graph_table, local_table,
-                                    query_profiles::query_predicates, single_query, root_from, root_to);
+    query_profiles::FixedAnchor fixed_anchor;
+    if (query_profiles::enabled && root_from && root_to) {
+      fixed_anchor = query_profiles::choose_anchor(runtime, vec, query_graph_table, local_table,
+                                                   query_profiles::query_predicates, single_query, root_from, root_to);
+      if (!runtime.hit && single_query) choose_general_operator(vec, *root_from, *root_to, fixed_anchor);
+      query_profiles::report(runtime, *root_from, *root_to);
+    }
 
     vector<QueryVertex> first_level;  // 记录第一层的顶点，实际即记录根顶点
     int pop_num = 0;                  // 记录每层出队元素的个数
@@ -992,6 +1050,9 @@ public:
         }
       }
     }
+
+    if (filter_input_edges && !general_direct && !edge_run::selected_empty)
+      general_query::order_levels(order_list, root_to->id, query_profiles::query_predicates);
 
     // 生成查询计划
     for (int i = 0; i < order_list.size(); i++)
@@ -1066,14 +1127,20 @@ public:
 #endif
 
     edge_run::apply_grouping_control(single_query);
-    if (edge_run::mode != edge_run::Root) {
+    if (edge_run::mode != edge_run::Root && !edge_run::selected_empty) {
       const AdjItem *anchor = nullptr;
+      auto frequency = [&](int predicate) {
+        return filter_input_edges ? query_profiles::query_predicates.at(predicate) : data_edge_label_frequency[predicate];
+      };
       for (const auto &edge : root_from->value.adj) {
         if (edge.id != root_to->id) continue;
+        if (fixed_anchor.found && edge.el == fixed_anchor.predicate && edge.d == fixed_anchor.direction) {
+          anchor = &edge;
+          break;
+        }
         if ((runtime.rule == query_profiles::Subject || runtime.rule == query_profiles::Object) &&
             edge.el == runtime.predicate) { anchor = &edge; break; }
-        if (!anchor || data_edge_label_frequency[edge.el] < data_edge_label_frequency[anchor->el])
-          anchor = &edge;
+        if (!anchor || frequency(edge.el) < frequency(anchor->el)) anchor = &edge;
       }
       if (!anchor) throw logic_error("missing query anchor");
       auto inserted = edge_run::programs.emplace(root_from->id, edge_run::Program(

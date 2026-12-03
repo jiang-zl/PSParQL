@@ -24,10 +24,12 @@ inline bool compile(const std::vector<GMatchVertex *> &query, Plan &plan) {
   for (const auto *v : query) {
     // The RDF converter uses the dictionary ID as both role ID and label.
     if (!v || v->id != v->value.l || !roles.emplace(v->id, v).second) return false;
-    if (v->id < 0 && v->value.adj.size() == query.size() - 1) {
-      if (center) return false;
+    if (v->value.adj.size() != query.size() - 1) continue;
+    // A single triple can be read from either end. Prefer an exact term
+    // lookup, then its subject. Larger stars have one possible center.
+    if (!center || (v->id >= 0 && center->id < 0) ||
+        ((v->id >= 0) == (center->id >= 0) && v->value.adj.front().d == EdgeDirect::OUT))
       center = v;
-    }
   }
   if (!center) return false;
 
@@ -43,12 +45,30 @@ inline bool compile(const std::vector<GMatchVertex *> &query, Plan &plan) {
     (edge.id < 0 ? star.leaves : star.fixed).push_back(edge);
     roles.erase(leaf);
   }
-  if (star.fixed.empty()) return false;
   plan = std::move(star);
   return true;
 }
 
 using Lists = std::vector<std::vector<int>>;
+
+struct LeafCounts {
+  std::map<std::pair<EdgeDirect, int>, size_t> channels;
+  std::vector<size_t> leaf_channels;
+  std::vector<unsigned long long> sizes;
+#ifdef PSPARQL_TRACE_BINDINGS
+  Lists witnesses;
+#endif
+  explicit LeafCounts(const std::vector<AdjItem> &leaves) {
+    for (const auto &leaf : leaves) {
+      auto slot = channels.emplace(std::make_pair(leaf.d, leaf.el), channels.size());
+      leaf_channels.push_back(slot.first->second);
+    }
+    sizes.resize(channels.size());
+#ifdef PSPARQL_TRACE_BINDINGS
+    witnesses.resize(channels.size());
+#endif
+  }
+};
 
 #ifdef PSPARQL_TRACE_BINDINGS
 inline void trace(const Plan &plan, int center, const Lists &lists,
@@ -69,8 +89,9 @@ inline void trace(const Plan &plan, int center, const Lists &lists,
 }
 #endif
 
-inline unsigned long long count_row(const Plan &plan, const GMatchVertex &center, Lists &lists,
+inline unsigned long long count_row(const Plan &plan, const GMatchVertex &center, LeafCounts &counts,
                                     edge_run::Footprint *footprint) {
+  if (plan.center >= 0 && center.id != plan.center) return 0;
   const auto &adj = center.value.adj;
   if (footprint) footprint->vertices.insert(center.id);
   for (const auto &fixed : plan.fixed) {
@@ -85,33 +106,38 @@ inline unsigned long long count_row(const Plan &plan, const GMatchVertex &center
     if (footprint) footprint->fact(center.id, fixed.d, fixed.el, fixed.id);
   }
 
-  if (!lists.empty()) {
-    for (auto &ids : lists) ids.clear();
-    edge_run::add(edge_run::ListBuilds, lists.size());
+  if (!counts.sizes.empty()) {
+    std::fill(counts.sizes.begin(), counts.sizes.end(), 0);
+#ifdef PSPARQL_TRACE_BINDINGS
+    for (auto &ids : counts.witnesses) ids.clear();
+#endif
+    edge_run::add(edge_run::ListBuilds, counts.sizes.size());
     edge_run::add(edge_run::ScanItems, adj.size());
     for (const auto &e : adj) {
-      for (size_t i = 0; i < lists.size(); ++i) {
-        const auto &leaf = plan.leaves[i];
-        if (e.d != leaf.d || e.el != leaf.el) continue;
-        auto &ids = lists[i];
-        if (!ids.empty() && ids.back() == e.id) continue;
-        ids.push_back(e.id);
-        if (footprint) footprint->fact(center.id, e.d, e.el, e.id);
-      }
+      auto channel = counts.channels.find({e.d, e.el});
+      if (channel == counts.channels.end()) continue;
+      // Finalized RDF rows contain one entry per distinct triple.
+      ++counts.sizes[channel->second];
+#ifdef PSPARQL_TRACE_BINDINGS
+      counts.witnesses[channel->second].push_back(e.id);
+#endif
+      if (footprint) footprint->fact(center.id, e.d, e.el, e.id);
     }
-    for (const auto &ids : lists)
-      if (ids.empty()) return 0;
+    if (std::find(counts.sizes.begin(), counts.sizes.end(), 0) != counts.sizes.end()) return 0;
   }
 
   // Each variable leaf has just one incident edge. Its witnesses may coincide
   // with those of any other leaf or with the center itself.
   unsigned long long count = 1;
-  for (const auto &ids : lists) {
-    if (ids.size() > 1 && count > std::numeric_limits<unsigned long long>::max() / ids.size())
+  for (size_t slot : counts.leaf_channels) {
+    const auto n = counts.sizes[slot];
+    if (n > 1 && count > std::numeric_limits<unsigned long long>::max() / n)
       throw std::overflow_error("star result count exceeds unsigned long long");
-    count *= ids.size();
+    count *= n;
   }
 #ifdef PSPARQL_TRACE_BINDINGS
+  Lists lists;
+  for (size_t slot : counts.leaf_channels) lists.push_back(counts.witnesses[slot]);
   std::vector<int> binding(lists.size());
   trace(plan, center.id, lists, binding, 0);
 #endif
@@ -143,7 +169,7 @@ inline unsigned long long evaluate(const Plan &plan, const std::vector<GMatchVer
   }
   const auto &centers = deduplicate ? unique : candidates;
   unsigned long long total = 0;
-  Lists lists(plan.leaves.size());
+  LeafCounts counts(plan.leaves);
   for (size_t begin = 0; begin < centers.size();) {
     const size_t size = std::min(cap, centers.size() - begin);
     const size_t end = begin + size;
@@ -153,7 +179,7 @@ inline unsigned long long evaluate(const Plan &plan, const std::vector<GMatchVer
     edge_run::add(edge_run::JoinedGroups, size > 1);
     edge_run::Footprint retained;
     for (size_t i = begin; i < end; ++i) {
-      auto count = count_row(plan, *centers[i], lists, edge_run::footprints ? &retained : nullptr);
+      auto count = count_row(plan, *centers[i], counts, edge_run::footprints ? &retained : nullptr);
       if (count > std::numeric_limits<unsigned long long>::max() - total)
         throw std::overflow_error("star result count exceeds unsigned long long");
       total += count;

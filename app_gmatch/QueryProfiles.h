@@ -22,6 +22,7 @@ static bool enabled = false;
 static std::string key, file;
 static unsigned long long input_triples = 0;
 static std::map<int, unsigned long long> query_predicates;
+constexpr unsigned long long small_anchor = 64;
 
 // Collect input counts before the worker broadcasts its legacy frequency
 // tables.
@@ -174,9 +175,11 @@ inline Shape describe(const std::vector<GMatchVertex *> &graph) {
   return shape;
 }
 
+struct Preview { bool registered = false, may_use_yago = false; };
+
 inline Policy lookup(const std::vector<GMatchVertex *> &graph,
-                     unsigned long long triples, bool *may_use_yago = nullptr) {
-  if (may_use_yago) *may_use_yago = false;
+                     unsigned long long triples, Preview *preview = nullptr) {
+  if (preview) *preview = {};
   if (key.empty())
     return {};
   std::ifstream input(file);
@@ -225,7 +228,7 @@ inline Policy lookup(const std::vector<GMatchVertex *> &graph,
         std::pair<unsigned long long, int> best{~0ULL, 0};
         for (const auto &item : shape.predicates) {
           if (item.second == marked && shape.occurrences.at(item.first) == 1)
-            best = std::min(best, std::make_pair(may_use_yago ? 0ULL : query_predicates.at(item.first),
+            best = std::min(best, std::make_pair(preview ? 0ULL : query_predicates.at(item.first),
                                                  item.first));
         }
         if (best.first == ~0ULL) continue;
@@ -235,15 +238,16 @@ inline Policy lookup(const std::vector<GMatchVertex *> &graph,
       if (count == shape.occurrences.end() || count->second != 1)
         continue;
     }
-    if (may_use_yago) {
+    if (preview) {
       // During input loading the triple count is still unknown. Keep the
       // sparse index if a selectable scale on the preferred layout uses it.
+      preview->registered = true;
       if (same_layout && !have_layout) {
         have_layout = true;
-        *may_use_yago = false;
+        preview->may_use_yago = false;
       }
       if (same_layout || !have_layout)
-        *may_use_yago |= edge_run::is_yago(static_cast<edge_run::Mode>(m));
+        preview->may_use_yago |= edge_run::is_yago(static_cast<edge_run::Mode>(m));
       continue;
     }
     Policy p;
@@ -282,8 +286,15 @@ inline Policy select(const std::vector<GMatchVertex *> &graph, bool single) {
   return p;
 }
 
+struct FixedAnchor {
+  bool found = false;
+  int predicate = 0;
+  EdgeDirect direction = EdgeDirect::OUT;
+  unsigned long long degree = 0;
+};
+
 template <class Table, class Local, class Frequency>
-void choose_anchor(const Policy &p, const std::vector<GMatchVertex *> &graph,
+FixedAnchor choose_anchor(const Policy &p, const std::vector<GMatchVertex *> &graph,
                    Table &query, const Local &local, const Frequency &frequency,
                    bool single, GMatchVertex *&first, GMatchVertex *&second) {
   if (p.rule == Subject || p.rule == Object) {
@@ -341,16 +352,26 @@ void choose_anchor(const Policy &p, const std::vector<GMatchVertex *> &graph,
     if (winner != directions.size()) {
       first = query.find(std::get<0>(directions[winner]))->second;
       second = query.find(std::get<1>(directions[winner]))->second;
-      if (best <= 64)
+      if (best <= small_anchor)
         edge_run::mode = edge_run::Endpoint;
+      FixedAnchor anchor;
+      anchor.found = true;
+      anchor.predicate = std::get<2>(directions[winner]);
+      anchor.direction = static_cast<EdgeDirect>(std::get<3>(directions[winner]));
+      anchor.degree = best;
+      return anchor;
     }
   }
+  return {};
+}
+
+inline void report(const Policy &p, const GMatchVertex &first, const GMatchVertex &second) {
   if (_my_rank == 0)
     std::fprintf(
         stderr,
         "QUERY_PROFILE %s mode=%s batch=%d first=%d second=%d ranks=%d threads=%d source=%s\n",
-        p.hit ? key.c_str() : "general", edge_run::mode_names[edge_run::mode],
-        edge_run::batch, first->id, second->id, _num_workers, num_compers,
+        p.hit ? key.c_str() : "general", edge_run::selected_empty ? "empty" : edge_run::mode_names[edge_run::mode],
+        edge_run::batch, first.id, second.id, _num_workers, num_compers,
         p.hit == 1   ? "calibrated"
         : p.hit == 2 ? "family"
                      : "general");
