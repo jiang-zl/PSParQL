@@ -27,6 +27,8 @@ class GMatchWorker : public Worker<GMatchComper>
   local_star::Plan star;
   pivot_match::Plan pivot;
   bool general_direct = false;
+  const query_domain::PredicateIndex *resident_index = nullptr;
+  int profile_hit = 0;
 
   void prepare_start_index() override {
     if (query_vertexes.size() != 1) return;
@@ -82,7 +84,7 @@ class GMatchWorker : public Worker<GMatchComper>
 
   void choose_general_operator(const VertexVec &graph, const GMatchVertex &first, const GMatchVertex &second,
                                const query_profiles::FixedAnchor &anchor) {
-    if (!filter_input_edges || edge_run::control_mode >= 0) return;
+    if ((!filter_input_edges && !resident_index) || edge_run::control_mode >= 0) return;
     for (const auto &p : query_profiles::query_predicates) {
       if (!p.second) { edge_run::selected_empty = true; return; }
     }
@@ -143,8 +145,76 @@ class GMatchWorker : public Worker<GMatchComper>
     return posting;
   }
 
+  const VertexVec &direct_candidates(int center, VertexVec &posting) {
+    if (edge_run::is_yago(edge_run::mode)) {
+      if (resident_index)
+        return resident_index->get(yago.incoming ? EdgeDirect::IN : EdgeDirect::OUT, yago.link);
+      if (collect_start_ids) return yago_candidates(posting);
+    }
+    return query_domain::candidates(*query_graph_table.find(center)->second, local_table, vertexes, posting);
+  }
+
 public:
   GMatchWorker(int num_compers) : Worker<GMatchComper>(num_compers) {}
+  GMatchWorker(int threads, GraphPartition &data, const std::string &scratch)
+      : Worker<GMatchComper>(threads, scratch, scratch, &data) {}
+
+  bool prepare_resident_query(const std::vector<std::array<int, 3>> &triples,
+                              const std::string &key, const query_domain::PredicateIndex &index) {
+    resident_index = &index;
+    query_vertexes.emplace_back();
+    auto &query = query_vertexes.back();
+    for (const auto &triple : triples) if (triple[1] < 0) return false;
+    for (const auto &triple : triples) {
+      const int subject = triple[0], object = triple[2];
+      append_input_edge(query_graph_table, input_row(query_graph_table, subject, subject),
+                        {object, object, EdgeDirect::OUT, triple[1]});
+    }
+    std::vector<int> fixed, exists;
+    for (const auto &entry : query_graph_table) {
+      auto *v = entry.second;
+      finalize_adjacency(*v);
+      query.push_back(v);
+      query_vertex_label.insert(v->value.l);
+      if (v->id >= 0) {
+        fixed.push_back(v->id);
+        exists.push_back(local_table.count(v->id));
+      }
+    }
+    if (!general_filter.compile(query)) return false;
+    if (!fixed.empty()) {
+      MPI_Allreduce(MPI_IN_PLACE, exists.data(), exists.size(), MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+      for (size_t i = 0; i < fixed.size(); ++i)
+        if (exists[i]) data_vertex_label_frequency[fixed[i]] = 1;
+    }
+    query_profiles::collect(query_vertexes, data_edge_label_frequency);
+    query_profiles::key = key == "-" ? "" : key;
+    if (key == "LUBM") {
+      // The controller recognizes the ontology. Let the actual registry
+      // resolve its query topology, including renumbered RDF dictionaries.
+      int match = 0;
+      if (_my_rank == MASTER_RANK) {
+        std::vector<int> exact, compatible;
+        for (int i = 1; i <= 7; ++i) {
+          query_profiles::key = "LUBM_Q" + std::to_string(i);
+          bool same = false;
+          if (query_profiles::lookup(query, query_profiles::input_triples, nullptr, &same).hit) {
+            compatible.push_back(i);
+            if (same) exact.push_back(i);
+          }
+        }
+        const auto &best = exact.empty() ? compatible : exact;
+        if (best.size() == 1) match = best.front();
+      }
+      MPI_Bcast(&match, 1, MPI_INT, MASTER_RANK, MPI_COMM_WORLD);
+      query_profiles::key = match ? "LUBM_Q" + std::to_string(match) : "";
+    }
+    if (query_profiles::key.compare(0, 5, "YAGO_") == 0)
+      yago_shape = yago_match::compile(query, yago);
+    return true;
+  }
+
+  int selected_profile() const { return profile_hit; }
 
   int check_profile(const char *query_path) {
     int matched = 0;
@@ -226,10 +296,7 @@ public:
     int center = edge_run::is_pivot(mode) ? pivot.center : star.center;
     if (edge_run::is_yago(mode)) center = yago.incoming ? yago.other_center : yago.center;
     std::vector<GMatchVertex *> posting;
-    const auto &centers = edge_run::is_yago(mode) && collect_start_ids
-                          ? yago_candidates(posting)
-                          : query_domain::candidates(*query_graph_table.find(center)->second,
-                                                     local_table, vertexes, posting);
+    const auto &centers = direct_candidates(center, posting);
     std::array<unsigned long long, 2> partial{};
     try {
       if (edge_run::is_yago(mode))
@@ -249,8 +316,8 @@ public:
     size_t total = 0;
     for (int rank = 0; rank < _num_workers; ++rank) {
       if (parts[2 * rank + 1] || parts[2 * rank] > std::numeric_limits<size_t>::max() - total) {
-        if (_my_rank == MASTER_RANK) std::fprintf(stderr, "Query result exceeds the supported count width\n");
-        MPI_Abort(MPI_COMM_WORLD, 2);
+        edge_run::count_overflow = true;
+        return true;
       }
       total += parts[2 * rank];
     }
@@ -956,8 +1023,10 @@ public:
 
     query_profiles::Policy runtime;
     const bool single_query = query_vertexes.size() == 1;
-    if (query_profiles::enabled)
+    if (query_profiles::enabled) {
       runtime = query_profiles::select(vec, single_query);
+      profile_hit = runtime.hit;
+    }
     const bool prefer_constant = query_profiles::enabled
         ? runtime.rule == query_profiles::Constant : ENABLE_LUBM_Q2_Q4_Q5_Q6 == 1;
     auto constant_cost = [&](const QueryVertex &v) -> double {
@@ -1109,7 +1178,7 @@ public:
       }
     }
 
-    if (!runtime.hit && filter_input_edges && !general_direct && !edge_run::selected_empty)
+    if (!runtime.hit && (filter_input_edges || resident_index) && !general_direct && !edge_run::selected_empty)
       general_query::order_levels(order_list, root_to->id, query_profiles::query_predicates);
 
     // 生成查询计划
@@ -1188,7 +1257,8 @@ public:
     if (edge_run::mode != edge_run::Root && !edge_run::selected_empty) {
       const AdjItem *anchor = nullptr;
       auto frequency = [&](int predicate) {
-        return filter_input_edges ? query_profiles::query_predicates.at(predicate) : data_edge_label_frequency[predicate];
+        return (filter_input_edges || resident_index) ? query_profiles::query_predicates.at(predicate)
+                                                     : data_edge_label_frequency[predicate];
       };
       for (const auto &edge : root_from->value.adj) {
         if (edge.id != root_to->id) continue;

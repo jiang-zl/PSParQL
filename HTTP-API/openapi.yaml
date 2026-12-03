@@ -1,0 +1,279 @@
+openapi: 3.1.1
+info:
+  title: PSParQL HTTP API
+  version: 1.0.0
+  description: 加载不可变数据库版本，同步查询常驻 MPI 会话并返回精确匹配行数。
+
+paths:
+  /load_db/:
+    post:
+      operationId: loadDatabase
+      summary: 从原始 RDF 或成套快照加载一个数据库版本
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoadRequest' }
+            examples:
+              importRdf:
+                value: { database: yago2, source: { format: ntriples, uri: 'hdfs:///datasets/yago2/raw.nt' } }
+              mountSnapshot:
+                value: { database: yago2, source: { format: psparql_snapshot, uri: 'hdfs:///psparql/yago2/v0001/manifest.json' } }
+      responses:
+        '202':
+          description: 装载作业已受理或仍在进行
+          headers:
+            Location: { $ref: '#/components/headers/JobLocation' }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/LoadJob' }
+                  - properties: { status: { enum: [queued, encoding, validating, loading] } }
+              example: { load_id: ld_01, database: yago2, version: v0001, status: queued }
+        '200':
+          description: 幂等重试取得原装载作业的终态
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/LoadJob' }
+                  - properties: { status: { enum: [ready, failed] } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429':
+          description: 配置的常驻数据库容量已满
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    get:
+      operationId: getLoadOrDatabase
+      summary: 查看装载作业或数据库状态
+      description: load_id 和 database 必须恰好提供一个。
+      parameters:
+        - { name: load_id, in: query, schema: { $ref: '#/components/schemas/Identifier' } }
+        - { name: database, in: query, schema: { $ref: '#/components/schemas/Identifier' } }
+      responses:
+        '200':
+          description: 按 load_id 返回作业，按 database 返回当前可服务版本
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - { $ref: '#/components/schemas/LoadJob' }
+                  - { $ref: '#/components/schemas/DatabaseStatus' }
+              examples:
+                load: { value: { load_id: ld_01, database: yago2, version: v0001, status: ready } }
+                database: { value: { database: yago2, active_version: v0001, status: ready, last_load_id: ld_01 } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /query/:
+    post:
+      operationId: submitQuery
+      summary: 固定数据库版本并执行一条查询
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/QueryRequest' }
+            example:
+              database: yago2
+              version: v0001
+              result_mode: count
+              sparql: >-
+                PREFIX y: <http://yago-knowledge.org/resource/>
+                SELECT ?n1 ?n2 WHERE {
+                  ?a y:isMarriedTo ?b . ?b y:isMarriedTo ?a .
+                  ?a y:wasBornIn ?c . ?b y:wasBornIn ?c .
+                  ?a y:hasPreferredName ?n1 . ?b y:hasPreferredName ?n2 .
+                }
+      responses:
+        '200':
+          description: 查询已执行成功，或幂等重试取得同一个成功结果
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/QueryJob' }
+                  - properties: { status: { const: succeeded } }
+              example: { query_id: q_01, database: yago2, version: v0001, status: succeeded, match_count: '226', plan: { source: family, profile: YAGO_Q4, mode: yago-reciprocal } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422':
+          description: 合法 SPARQL 超出已支持的查询范围
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - { $ref: '#/components/schemas/ErrorEnvelope' }
+                  - allOf:
+                      - { $ref: '#/components/schemas/QueryJob' }
+                      - properties: { status: { const: failed } }
+              example: { error: { code: UNSUPPORTED_QUERY, message: '首版支持固定谓词，查询中出现了变量谓词。' } }
+        '429':
+          description: 查询队列已满
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500': { $ref: '#/components/responses/ExecutionError' }
+        '503': { $ref: '#/components/responses/ExecutionError' }
+    get:
+      operationId: getQuery
+      summary: 获取已受理查询的状态和结果
+      parameters:
+        - { name: query_id, in: query, required: true, schema: { $ref: '#/components/schemas/Identifier' } }
+      responses:
+        '200':
+          description: 返回查询作业，成功时包含精确计数，失败时包含错误原因
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/QueryJob' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+components:
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      description: 可选。同一操作、数据库、键和业务参数复用同一作业。重复的查询请求等待原结果。
+      schema: { type: string, minLength: 1, maxLength: 256 }
+  headers:
+    JobLocation:
+      required: true
+      description: 本次作业的状态地址
+      schema: { type: string, format: uri-reference }
+  responses:
+    BadRequest:
+      description: 请求结构、参数或 SPARQL 语法有误
+      content:
+        application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } }
+    NotFound:
+      description: 数据库或作业不存在
+      content:
+        application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } }
+    Conflict:
+      description: 数据库尚未就绪、指定版本冲突、装载冲突或幂等键冲突
+      content:
+        application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } }
+    ExecutionError:
+      description: 引擎不可用或执行失败，已接单时返回查询号和失败详情
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - { $ref: '#/components/schemas/ErrorEnvelope' }
+              - allOf:
+                  - { $ref: '#/components/schemas/QueryJob' }
+                  - properties: { status: { const: failed } }
+    Unavailable:
+      description: 服务临时不可用，包括引擎切换或恢复
+      content:
+        application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } }
+  schemas:
+    Identifier: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$' }
+    LoadRequest:
+      type: object
+      additionalProperties: false
+      required: [database, source]
+      properties:
+        database: { $ref: '#/components/schemas/Identifier' }
+        source:
+          type: object
+          additionalProperties: false
+          required: [format, uri]
+          properties:
+            format: { type: string, enum: [ntriples, psparql_snapshot] }
+            uri:
+              type: string
+              format: uri
+              pattern: '^(hdfs|file)://'
+              description: N-Triples 文件、目录或完整快照的 manifest.json。file URI 用于本地文件模式。
+    QueryRequest:
+      type: object
+      additionalProperties: false
+      required: [database, sparql]
+      properties:
+        database: { $ref: '#/components/schemas/Identifier' }
+        version: { $ref: '#/components/schemas/Identifier', description: 省略时固定接单时的活动版本 }
+        sparql: { type: string, minLength: 1, description: 非空连通基本图模式的 SELECT 或 COUNT(*)，最多 128 个不同三元组模式 }
+        result_mode: { type: string, const: count, default: count }
+    Error:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code: { type: string, minLength: 1 }
+        message: { type: string, minLength: 1 }
+    ErrorEnvelope:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error: { $ref: '#/components/schemas/Error' }
+    LoadJob:
+      type: object
+      additionalProperties: false
+      required: [load_id, database, version, status]
+      properties:
+        manifest_uri: { type: string, format: uri }
+        load_id: { $ref: '#/components/schemas/Identifier' }
+        database: { $ref: '#/components/schemas/Identifier' }
+        version: { $ref: '#/components/schemas/Identifier' }
+        status: { type: string, enum: [queued, encoding, validating, loading, ready, failed] }
+        error: { $ref: '#/components/schemas/Error' }
+      if: { properties: { status: { const: failed } } }
+      then: { required: [error] }
+      else: { not: { required: [error] } }
+    DatabaseStatus:
+      type: object
+      additionalProperties: false
+      required: [database, active_version, status, last_load_id]
+      properties:
+        database: { $ref: '#/components/schemas/Identifier' }
+        active_version: { type: [string, 'null'], minLength: 1, description: 首次发布前为 null }
+        last_load_id: { $ref: '#/components/schemas/Identifier' }
+        status: { type: string, enum: [loading, ready, switching, recovering, failed] }
+      if: { properties: { status: { const: ready } } }
+      then: { properties: { active_version: { type: string } } }
+    Plan:
+      type: object
+      additionalProperties: false
+      required: [source, mode]
+      properties:
+        source: { type: string, enum: [family, calibrated, general, dictionary] }
+        mode: { type: string, minLength: 1, description: 实际执行的方式，包括空结果证明 empty }
+        profile: { type: string, minLength: 1 }
+    QueryJob:
+      type: object
+      additionalProperties: false
+      required: [query_id, database, version, status]
+      properties:
+        query_id: { $ref: '#/components/schemas/Identifier' }
+        database: { $ref: '#/components/schemas/Identifier' }
+        version: { $ref: '#/components/schemas/Identifier' }
+        status: { type: string, enum: [queued, running, succeeded, failed] }
+        match_count: { type: string, pattern: '^(0|[1-9][0-9]*)$' }
+        plan: { $ref: '#/components/schemas/Plan' }
+        error: { $ref: '#/components/schemas/Error' }
+        timing_ms:
+          type: object
+          additionalProperties: false
+          properties:
+            queue: { type: number, minimum: 0 }
+            encode: { type: number, minimum: 0 }
+            execute: { type: number, minimum: 0 }
+      allOf:
+        - if: { properties: { status: { const: succeeded } } }
+          then: { required: [match_count, plan] }
+          else:
+            not: { anyOf: [{ required: [match_count] }, { required: [plan] }] }
+        - if: { properties: { status: { const: failed } } }
+          then: { required: [error] }
+          else: { not: { required: [error] } }

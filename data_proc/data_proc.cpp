@@ -1,6 +1,7 @@
 #include <raptor2/raptor2.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <fstream>
 #include <iostream>
@@ -105,6 +106,45 @@ int intern_term(Dictionary &dictionary, raptor_world *world, const string &token
   return intern(dictionary, term_key(world, token));
 }
 
+bool read_triple(const string &line, array<string, 3> &terms, bool require_dot = false)
+{
+  size_t pos = 0;
+  skip_space(line, pos);
+  if (pos == line.size() || line[pos] == '#') return false;
+  for (string &term : terms) term = read_term(line, pos);
+  skip_space(line, pos);
+  if (pos < line.size() && line[pos] == '.') ++pos;
+  else if (require_dot) throw runtime_error("missing final dot in N-Triples");
+  skip_space(line, pos);
+  if (pos < line.size() && line[pos] != '#') throw runtime_error("unexpected text after object");
+  return true;
+}
+
+// Stream the same canonical term keys to the demo's on-disk dictionary.
+// Each field is an N-Triples token with escaped control characters.
+void stream_terms(raptor_world *world, istream &input, bool query)
+{
+  string line;
+  size_t number = 0;
+  array<string, 3> terms;
+  try {
+    while (getline(input, line)) {
+      ++number;
+      if (!read_triple(line, terms, !query)) continue;
+      for (size_t i = 0; i < terms.size(); ++i) {
+        string &token = terms[i];
+        if (query && token[0] == '?' && i != 1) continue;
+        if (token[0] != '<' && !(i != 1 && token.compare(0, 2, "_:") == 0) &&
+            !(i == 2 && token[0] == '"')) throw runtime_error("expected an RDF term");
+        token = term_key(world, token);
+        if (token.find_first_of("\t\n\r") != string::npos) throw runtime_error("unescaped control character");
+      }
+      cout << terms[0] << '\t' << terms[1] << '\t' << terms[2] << '\n';
+    }
+  } catch (const exception &e) { throw runtime_error("line " + to_string(number) + ": " + e.what()); }
+  if (input.bad() || !cout) throw runtime_error("term stream I/O failed");
+}
+
 struct Encoder
 {
   raptor_world *world;
@@ -129,20 +169,15 @@ struct Encoder
     while (getline(input, line))
     {
       ++number;
-      size_t pos = 0;
-      skip_space(line, pos);
-      if (pos == line.size() || line[pos] == '#') continue;
       try
       {
-        const int subject = vertex(read_term(line, pos), query);
-        string p = read_term(line, pos);
+        array<string, 3> terms;
+        if (!read_triple(line, terms)) continue;
+        const int subject = vertex(terms[0], query);
+        const string &p = terms[1];
         if (p[0] == '?') throw runtime_error("predicate variables are unsupported");
         const int predicate = intern_term(predicates, world, p);
-        const int object = vertex(read_term(line, pos), query);
-        skip_space(line, pos);
-        if (pos < line.size() && line[pos] == '.') ++pos;
-        skip_space(line, pos);
-        if (pos < line.size() && line[pos] != '#') throw runtime_error("unexpected text after object");
+        const int object = vertex(terms[2], query);
         graph[subject].emplace_back(object, predicate);
       }
       catch (const runtime_error &error)
@@ -173,9 +208,11 @@ struct Encoder
 
 int main(int argc, char **argv)
 {
+  const bool streaming = argc == 3 && string(argv[1]) == "--terms";
   if (argc != 1 && (argc < 3 || argc % 2 == 0))
   {
-    cerr << "usage: data_proc DATA DATA_ADJ [QUERY QUERY_ADJ ...]\n";
+    cerr << "usage: data_proc DATA DATA_ADJ [QUERY QUERY_ADJ ...]\n"
+            "       data_proc --terms data|query < input\n";
     return 2;
   }
   unique_ptr<raptor_world, decltype(&raptor_free_world)> world(raptor_new_world(), raptor_free_world);
@@ -184,7 +221,14 @@ int main(int argc, char **argv)
   encoder.world = world.get();
   try
   {
-    if (argc == 1)
+    if (streaming) {
+      const string mode = argv[2];
+      if (mode != "data" && mode != "query") throw runtime_error("usage: data_proc --terms data|query");
+      ios::sync_with_stdio(false);
+      cin.tie(nullptr);
+      stream_terms(world.get(), cin, mode == "query");
+      return 0;
+    } else if (argc == 1)
     {
       encoder.convert("YAGO2.txt", "yago/YAGO2.txt", false);
       for (int i = 1; i <= 4; ++i)

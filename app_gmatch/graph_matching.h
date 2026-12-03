@@ -1456,7 +1456,7 @@ size_t graph_matching3(const vector<QueryPlanVertex> &plan, GMatchSubgraph &grap
     row << '\n';
     fputs(row.str().c_str(), stdout);
 #endif
-    ++count;
+    edge_run::add_count(count, 1);
     return 0;
   }
 
@@ -1465,7 +1465,7 @@ size_t graph_matching3(const vector<QueryPlanVertex> &plan, GMatchSubgraph &grap
 #ifndef PSPARQL_TRACE_BINDINGS
   if (depth + 1 == plan.size() && plan[depth].self_edges.empty())
   {
-    count += candidates.size();
+    edge_run::add_count(count, candidates.size());
     return 0;
   }
 #endif

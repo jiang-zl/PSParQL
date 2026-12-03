@@ -77,6 +77,26 @@ public:
 
   typedef Trimmer<VertexT> TrimmerT;
 
+  // Graph rows and their ownership map outlive individual queries in a
+  // resident session. A CLI worker owns its own partition.
+  struct GraphPartition {
+    VertexVec rows;
+    VTable table;
+    hash_map<EdgeLabel, unsigned long long> local_predicates;
+#if PARTITION_TYPE == 1
+    hash_map<KeyT, int> owners;
+#endif
+    bool dictionary_ids = true;
+    GraphPartition() = default;
+    GraphPartition(const GraphPartition &) = delete;
+    GraphPartition &operator=(const GraphPartition &) = delete;
+    ~GraphPartition() {
+      for (auto *row : rows) delete row;
+    }
+  };
+  GraphPartition private_partition;
+  GraphPartition &partition;
+
   //=======================================================
   // worker's data structures
 
@@ -89,9 +109,10 @@ public:
    * local_table 是当前 worker 存储的本地顶点，存储的顶点和 vertexes 一样，只不过用 Map 存储。
    * 用 Map 存储的原因，是为了在处理其它 worker 的顶点拉取请求时，可以通过顶点 id 快速查找相应顶点
    */
-  VTable local_table; // key-value store of my vertex
-  bool rdf_dictionary_ids = true;
+  VTable &local_table = partition.table;
+  bool &rdf_dictionary_ids = partition.dictionary_ids;
   int loaded_graph_files = 0;
+  int partition_passes = 0;
   bool filter_input_edges = false;
   bool defer_input_rows = false;
   unsigned long long input_edges_read = 0;
@@ -138,18 +159,18 @@ public:
   /**
    * 数据图中各个边标签出现的频率
    */
-  hash_map<Label, unsigned long long> data_edge_label_frequency;
+  hash_map<Label, unsigned long long> &data_edge_label_frequency = partition.local_predicates;
 
 
   /**
    * 远程顶点的缓存
    */
-  CTable *cache_table; // cached remote vertices, it creates ReqQueue for appeding reqs
+  CTable *cache_table = nullptr;
 
   /**
    * 存储本地顶点，与 local_table 中数据一样，只不过使用的数据结构不同
    */
-  VertexVec vertexes;
+  VertexVec &vertexes = partition.rows;
 
   /**
    * 存储所有查询图中的顶点，一个 VertexVec 代表一个查询图
@@ -185,7 +206,9 @@ public:
   //=======================================================
   // constructor & destructor
 
-  Worker(int comper_num, string local_disk_path = "buffered_tasks", string report_path = "report")
+  Worker(int comper_num, string local_disk_path = "buffered_tasks", string report_path = "report",
+         GraphPartition *shared = nullptr)
+      : partition(shared ? *shared : private_partition)
   {
     num_compers = comper_num;
     TASK_DISK_BUFFER_DIR = local_disk_path;
@@ -194,6 +217,11 @@ public:
     _mkdir(REPORT_DIR.c_str());
     //------
     global_end_label = false;
+    global_num_idle = 0;
+    global_inner_work_steal_label = false;
+    global_load_num = 0;
+    global_cache_size = 0;
+    global_vertex_pos = 0;
     local_idle = false;
     global_trimmer = NULL;
     global_aggregator = NULL;
@@ -202,7 +230,7 @@ public:
     for (int i = 0; i < _num_workers; i++)
       req_counter[i] = 0; // must be before the next line
     // cout<<"_num_workers:"<<_num_workers<<endl;
-    global_vcache = cache_table = new CTable;
+    global_vcache = nullptr;
     global_local_table = &local_table;
 
     global_query_graph_table = &query_graph_table;
@@ -225,7 +253,7 @@ public:
 
 
 #if PARTITION_TYPE == 1
-    global_partition_table = new hash_map<KeyT, int>; // 分区表
+    global_partition_table = &partition.owners;
 #endif
     global_task_queue = new conque_p<TaskT>; // Worker 内部全局任务队列，用于存储工作窃取的任务
 
@@ -249,10 +277,9 @@ public:
 
   virtual ~Worker()
   {
-    for (int i = 0; i < vertexes.size(); i++)
-    {
-      delete vertexes[i];
-    }
+    // Join the threads while their graph, query, and counters still exist.
+    delete[] compers;
+    delete cache_table;
     for (int i = 0; i < query_vertexes.size(); i++)
     {
       for (int j = 0; j < query_vertexes[i].size(); j++)
@@ -261,15 +288,15 @@ public:
       }
     }
 
-    delete[] compers;
     delete[] taskmap_vec;
     delete[] global_tasknum_vec;
     delete[] global_mem_tasknum_vec;
     delete[] global_task_graph_size_vec;
     delete[] global_task_graph_id_vec;
+    global_tasknum_vec = global_mem_tasknum_vec = nullptr;
+    global_task_graph_size_vec = global_task_graph_id_vec = nullptr;
     delete[] idle_set;
     delete[] req_counter;
-    delete cache_table;
 
     // 删除同层顶点之间的边关系
     hash_map<KeyT, EdgeVector> *edge = (hash_map<KeyT, EdgeVector> *)global_same_layer_edge;
@@ -283,11 +310,6 @@ public:
 
     hash_map<KeyT, QueryPlanVertex> *query_plan_vertex_table = (hash_map<KeyT, QueryPlanVertex> *)global_query_plan_vertex_table; // 查询计划点表
     delete query_plan_vertex_table;
-
-#if PARTITION_TYPE == 1
-    hash_map<KeyT, int> *partition_table = (hash_map<KeyT, int> *)global_partition_table; // 分区表
-    delete partition_table;
-#endif
 
     conque_p<TaskT> *task_queue_ptr = (conque_p<TaskT> *)global_task_queue; // Worker 内部全局任务队列，用于存储工作窃取的任务
     delete task_queue_ptr;
@@ -369,7 +391,9 @@ public:
       auto *v = kv.second;
       finalize_adjacency(*v);
       rows.push_back(v);
-      ++data_vertex_label_frequency[v->value.l];
+      // The resident RDF loader resolves query constants in the owned row
+      // table. It needs no additional histogram of every dictionary term.
+      if (&partition == &private_partition) ++data_vertex_label_frequency[v->value.l];
     }
   }
 
@@ -393,6 +417,7 @@ public:
   {
     char *pch;
     pch = strtok(line, " \t\r");
+    if (!pch) return;
     int id = atoi(pch);
     pch = strtok(NULL, " \t\r");
     int vl = atoi(pch);
@@ -670,6 +695,7 @@ public:
    */
   void sync_graph(VertexVec &vVec)
   {
+    ++partition_passes;
     int files = loaded_graph_files;
     if (_num_workers > 1)
       MPI_Allreduce(MPI_IN_PLACE, &files, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
@@ -1250,14 +1276,11 @@ public:
   virtual void prepare_seed_tasks() {}
   virtual bool compute_direct(FinalT &) { return false; }
 
-  void run(const WorkerParams &params)
+  bool run(const WorkerParams &params)
   {
-    // check path + init
-    if (_my_rank == MASTER_RANK)
-    {
-      if (dirCheck(params.input_path.c_str()) == -1)
-        return;
-    }
+    int valid = _my_rank != MASTER_RANK || dirCheck(params.input_path.c_str()) == 0;
+    MPI_Bcast(&valid, 1, MPI_INT, MASTER_RANK, MPI_COMM_WORLD);
+    if (!valid) return false;
     init_timers();
 
     // dispatch splits
@@ -1288,6 +1311,30 @@ public:
       }
     }
 
+    load_partitioned_graph(params);
+    collect_query_statistics();
+    // The map deserializer inserts entries. A broadcast must replace prior
+    // per-split values so every rank builds the same execution plan.
+    if (_my_rank != MASTER_RANK) {
+      data_vertex_label_frequency.clear();
+      data_edge_label_frequency.clear();
+    }
+    broadcast_data(data_vertex_label_frequency);
+    broadcast_data(data_edge_label_frequency);
+    worker_barrier();
+    StopTimer(WORKER_TIMER);
+    PrintTimer("Load Time", WORKER_TIMER);
+    if (!execute_queries()) {
+      if (_my_rank == MASTER_RANK) std::fprintf(stderr, "COUNT_OVERFLOW: query result exceeds the supported count width\n");
+      return false;
+    }
+    if (_my_rank == MASTER_RANK && global_agg)
+      get_aggregator()->printFinal(*static_cast<FinalT *>(global_agg));
+    return true;
+  }
+
+  void load_partitioned_graph(const WorkerParams &params)
+  {
     vector<vector<string>> *arrangement;
     if (_my_rank == MASTER_RANK)
     {
@@ -1320,83 +1367,22 @@ public:
     //  vertexes 是当前 worker 读取的顶点，因为读取到的顶点不一定是分区到当前 worker ，因此通过 sync_graph 操作将顶点进行分区并发送给相应的分区（即 worker）
     if (defer_input_rows) finish_staged_input();
     sync_graph(vertexes); // 作用，数据归位，将根据顶点 id 的哈希值进行分区，然后将顶点数据发给其真正应该所处的 worker
-    collect_query_statistics();
-    // The map deserializer inserts entries. A broadcast must replace prior
-    // per-split values so every rank builds the same execution plan.
-    if (_my_rank != MASTER_RANK) {
-      data_vertex_label_frequency.clear();
-      data_edge_label_frequency.clear();
-    }
-    broadcast_data(data_vertex_label_frequency);
-    broadcast_data(data_edge_label_frequency);
+    set_local_table(vertexes);
+  }
 
-    // for (const auto &v : query_vertexes[0])
-    // {
-    //   const vector<AdjItem> &adj = v->value.adj;
-    //   for (const auto &temp : adj)
-    //   {
-    //     printf("edge label: %d, count[%d] in data graph is: %d\n", temp.el, temp.el, data_edge_label_frequency[temp.el]);
-    //   }
-    // }
+  bool execute_queries()
+  {
+    edge_run::count_overflow = false;
+    execute_query_tasks();
+    // Aggregation can overflow on a remote rank or in the final root sum.
+    // Only publish the count once all computation and reductions have ended.
+    int overflow = edge_run::count_overflow.load();
+    MPI_Allreduce(MPI_IN_PLACE, &overflow, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    return !overflow;
+  }
 
-    // init global_vertex_pos
-    global_vertex_pos = 0;
-
-    // use "vertexes" to set local_table
-    set_local_table(vertexes); // 将顶点向量转换成顶点 Map
-
-    // barrier for data loading
-    worker_barrier();
-    StopTimer(WORKER_TIMER);
-    PrintTimer("Load Time", WORKER_TIMER);
-
-    // 调试查询图读入、广播
-    // cout << "调试查询图读入、广播" << endl;
-    // for (const auto &v : query_vertexes[0])
-    // {
-    //   cout << "v.id=" << v->id << ", v.l=" << v->value.l << ", v.adj.inAdjSize=" << v->value.inAdjSize << ", v.adj.outAdjSize=" << v->value.outAdjSize << ": in_adj={";
-    //   const vector<AdjItem> &adj = v->value.adj;
-    //   for (const auto &temp : adj)
-    //   {
-    //     if (EdgeDirect::IN != temp.d)
-    //       continue;
-    //     cout << "(id=" << temp.id << ", l=" << temp.l << ", el=" << temp.el << ") ";
-    //   }
-    //   cout << "}, out_adj={";
-    //   for (const auto &temp : adj)
-    //   {
-    //     if (EdgeDirect::OUT != temp.d)
-    //       continue;
-    //     cout << "(id=" << temp.id << ", l=" << temp.l << ", el=" << temp.el << ") ";
-    //   }
-    //   cout << "}" << endl;
-    // }
-
-    // 调试数据图读入、广播
-    // cout << "调试数据图读入、广播" << endl;
-    // for (const auto &v : vertexes)
-    // {
-    //   cout << "v.id=" << v->id << ", v.l=" << v->value.l << ": in_adj={";
-    //   const vector<AdjItem> &adj = v->value.adj;
-    //   for (const auto &temp : adj)
-    //   {
-    //     if (EdgeDirect::IN != temp.d)
-    //       continue;
-    //     cout << "(id=" << temp.id << ", l=" << temp.l << ", el=" << temp.el << ") ";
-    //   }
-    //   cout << "}, out_adj={";
-    //   for (const auto &temp : adj)
-    //   {
-    //     if (EdgeDirect::OUT != temp.d)
-    //       continue;
-    //     cout << "(id=" << temp.id << ", l=" << temp.l << ", el=" << temp.el << ") ";
-    //   }
-    //   cout << "}" << endl;
-    // }
-
-    // ReqQueue already set, by Worker::cache_table
-    //>> by this time, ReqQueue occupies about 0.3% CPU
-
+  void execute_query_tasks()
+  {
     ResetTimer(WORKER_TIMER); // 开始计时
     //  遍历查询图列表，逐个生成查询计划
     hash_map<KeyT, EdgeVector> &edge = *(hash_map<KeyT, EdgeVector> *)global_same_layer_edge;
@@ -1505,9 +1491,10 @@ public:
     if (global_agg && compute_direct(*static_cast<FinalT *>(global_agg))) {
       global_end_label = true;
       finish_tasks();
-      if (_my_rank == MASTER_RANK) get_aggregator()->printFinal(*static_cast<FinalT *>(global_agg));
       return;
     }
+    // Direct plans do not use the pull queue or its sender thread.
+    global_vcache = cache_table = new CTable;
     prepare_seed_tasks();
     // 创建并启动一个 ReqServer 线程，负责接收请求和处理请求
     // set up ReqServer (containing RespQueue), let it know local_table for responding reqs

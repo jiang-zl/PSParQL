@@ -4,9 +4,31 @@
 #include "QueryProfiles.h"
 #include <algorithm>
 #include <limits>
+#include <unordered_map>
 
 namespace query_domain {
 using Table = hash_map<VertexID, GMatchVertex *>;
+
+// Each posting contains owned RDF rows once, including when a subject has
+// many objects with the same predicate. Pointers borrow the resident graph.
+class PredicateIndex {
+  using Postings = std::unordered_map<int, std::vector<GMatchVertex *>>;
+  Postings outgoing, incoming;
+  const std::vector<GMatchVertex *> empty;
+public:
+  void build(const std::vector<GMatchVertex *> &vertices) {
+    for (auto *v : vertices)
+      for (const auto &e : v->value.adj) {
+        auto &rows = (e.d == EdgeDirect::OUT ? outgoing : incoming)[e.el];
+        if (rows.empty() || rows.back() != v) rows.push_back(v);
+      }
+  }
+  const std::vector<GMatchVertex *> &get(EdgeDirect direction, int predicate) const {
+    const auto &postings = direction == EdgeDirect::OUT ? outgoing : incoming;
+    const auto it = postings.find(predicate);
+    return it == postings.end() ? empty : it->second;
+  }
+};
 
 // Every vertex in these optimizations is a real RDF term with label == ID.
 // In particular, the inverse adjacency at a fixed term is its exact posting.

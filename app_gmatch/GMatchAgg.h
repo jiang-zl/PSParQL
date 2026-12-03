@@ -42,7 +42,7 @@ public:
     // count += task_count;
     for (auto &count : task_count)
     {
-      part_count[count.first] += count.second;
+      edge_run::add_count(part_count[count.first], count.second);
     }
   }
 
@@ -51,7 +51,7 @@ public:
     // sum += partial_count; //add all other machines' counts (not master's)
     for (auto &p_count : partial_count)
     {
-      sum_count[p_count.first] += p_count.second;
+      edge_run::add_count(sum_count[p_count.first], p_count.second);
     }
   }
 
@@ -73,7 +73,7 @@ public:
 
     for (auto &count0 : part_count)
     {
-      sum_count[count0.first] += count0.second;
+      edge_run::add_count(sum_count[count0.first], count0.second);
     }
 
     // 边聚合边输出
@@ -98,9 +98,10 @@ public:
       for (const auto &plan : plans)
       {
         auto it = result.find(plan.first);
-        cout << "the number of matching results for query is: "
-             << (it == result.end() ? 0 : it->second) << endl;
+        std::printf("the number of matching results for query is: %zu\n",
+                    it == result.end() ? size_t(0) : it->second);
       }
+      std::fflush(stdout);
       // cout << "count1:" << result.size() << endl;
     }
   }

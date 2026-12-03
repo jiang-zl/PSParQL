@@ -1,0 +1,216 @@
+"""Black-box curl + MPI acceptance test; uses the local-HDFS adapter and private state."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import time
+
+REPO = Path(__file__).resolve().parents[1]
+API = REPO / "HTTP-API"
+
+
+def test(tmp):
+    state, imports = tmp / "state", tmp / "imports"
+    imports.mkdir()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    env = dict(os.environ, PSPARQL_FS="local", PSPARQL_HTTP_HOST="0.0.0.0", PSPARQL_HTTP_PORT=str(port),
+               PSPARQL_HTTP_STATE=str(state), PSPARQL_IMPORT_ROOT=str(imports), PSPARQL_RANKS="2", PSPARQL_THREADS="2",
+               PSPARQL_QUERY_CAPACITY="8", PSPARQL_MAX_DATABASES="2")
+    env.pop("PSPARQL_HOSTS", None)
+    def service(action, check=True):
+        return subprocess.run([str(API/"service.sh"), action], env=env, cwd=tmp, check=check, timeout=180)
+    def request(path, body=None, key=None, expected=200, host="127.0.0.1"):
+        cmd = ["curl", "--silent", "--show-error", "--noproxy", "*", "--max-time", "100", "-w", "\n%{http_code}"]
+        if key:
+            cmd.extend(["-H", "Idempotency-Key: " + key])
+        if body is not None:
+            cmd.extend(["-H", "Content-Type: application/json", "--data-binary", json.dumps(body)])
+        raw = subprocess.check_output(cmd + [f"http://{host}:{port}" + path], text=True)
+        record, code = raw.rsplit("\n", 1)
+        assert int(code) == expected, (path, code, record)
+        return json.loads(record)
+    def wait(path, statuses, field="status"):
+        end = time.monotonic() + 90
+        while time.monotonic() < end:
+            job = request(path)
+            if job[field] in statuses:
+                return job
+            time.sleep(0.1)
+        raise AssertionError((path, job))
+    q4 = (REPO/"benchmarks/queries/yago2/variants/q4-reciprocal.rq").read_text()
+    q3 = (REPO/"benchmarks/queries/yago2/3.rq").read_text()
+    def query(text, count, **kwargs):
+        result = request("/query/", {"database":"demo", "sparql":text}, **kwargs)
+        assert (result["status"],result["match_count"]) == ("succeeded",str(count)),result
+        return result
+    raw = imports/"raw"; raw.mkdir()
+    shutil.copyfile(API/"demo.nt", raw/"a.nt")
+    (raw/"b.nt").write_text((API/"demo.nt").read_text().splitlines()[0]+'\n_:x <urn:p> "x"@EN .\n')
+    with (raw/"a.nt").open("a") as f:
+        f.write('_:x <urn:p> "x"@en .\n<urn:item> <urn:id> "01"^^<http://www.w3.org/2001/XMLSchema#integer> .\n')
+        f.write('<urn:course> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://swat.cse.lehigh.edu/onto/univ-bench.owl#Course> .\n'
+                '<urn:course> <http://swat.cse.lehigh.edu/onto/univ-bench.owl#name> "Course" .\n'
+                '<urn:course> <urn:other> <http://swat.cse.lehigh.edu/onto/univ-bench.owl#Course> .\n')
+        for i in range(16):
+            f.write(f'<urn:hub> <urn:choice> <urn:v{i}> .\n')
+    payload = {"database":"demo","source":{"format":"ntriples","uri":raw.as_uri()}}
+    try:
+        service("start"); service("start"); service("status")
+        host = subprocess.check_output(["hostname","-I"],text=True).split()[0]
+        job = request("/load_db/",payload,"demo-import",202,host)
+        check = wait("/load_db/?load_id="+job["load_id"], {"ready","failed"})
+        assert check["status"]=="ready",check
+        version=job["version"]; marker=state/"snapshots"/"demo"/version
+        assert request("/load_db/",payload,"demo-import")["load_id"]==job["load_id"]
+        assert request("/load_db/?database=demo")["active_version"]==version
+        def rank_pid(directory):
+            import re
+            return int(re.findall(r"RESIDENT_GRAPH .*?pid=(\d+)", (directory/"mpi.log").read_text())[-1])
+        # An entire session can answer even after its encoded graph disappears.
+        graph=marker/"graph"; moved=marker/"test-away";graph.rename(moved)
+        try:
+            assert query(q4,2,host=host)["plan"]["mode"]=="yago-reciprocal"
+            query(q3,4)
+            ub='PREFIX ub: <http://swat.cse.lehigh.edu/onto/univ-bench.owl#> '
+            assert query(ub+'SELECT * WHERE { ?s ub:name ?n . ?s a ub:Course }',1)["plan"]["profile"]=="LUBM_Q2"
+            assert query(ub+'SELECT * WHERE { ?s ub:name ?n . ?s <urn:other> ub:Course }',1)["plan"]["source"]=="general"
+            def fan(n):
+                return "SELECT * WHERE {"+" ".join(f"<urn:hub> <urn:choice> ?v{i} ." for i in range(n))+"}"
+            query(fan(14), 16**14)
+            assert request("/query/",{"database":"demo","sparql":fan(16)},expected=500)["error"]["code"]=="COUNT_OVERFLOW"
+            query('SELECT (COUNT(*) AS ?n) WHERE { ?x <urn:p> "x"@en }',2)
+            query('SELECT * WHERE { ?x <urn:id> "1"^^<http://www.w3.org/2001/XMLSchema#integer> }',0)
+            assert query('SELECT * WHERE { ?x <urn:unknown> ?y }',0)["plan"]["mode"]=="empty"
+            with ThreadPoolExecutor(6) as pool:
+                records=list(pool.map(lambda i:query(q4 if i%2 else q3,2 if i%2 else 4,
+                                       key="shared-query" if i%2 else None),range(6)))
+            assert len({r["query_id"] for r in records[1::2]})==1
+            assert len({r["query_id"] for r in records[::2]})==3
+            # Holding rank 0 briefly makes the request exceed the old one-second boundary.
+            rank = rank_pid(marker)
+            os.kill(rank,signal.SIGSTOP)
+            with ThreadPoolExecutor(1) as pool:
+                try:
+                    waiting = pool.submit(query,q4,2)
+                    time.sleep(1.3)
+                    assert not waiting.done()
+                    assert request("/load_db/?database=demo")["status"]=="ready"
+                finally:
+                    os.kill(rank,signal.SIGCONT)
+                assert waiting.result()["status"]=="succeeded"
+            result = records[1]
+            assert request("/query/?query_id="+result["query_id"])==result
+            assert (marker/"mpi.log").read_text().count("RESIDENT_GRAPH")==1
+            for sparql,code in [("BAD",400),("SELECT DISTINCT ?x WHERE {?x <urn:p> ?o}",422),
+                    ("SELECT * WHERE {?a ?p ?b}",422),("SELECT * WHERE {?a <urn:p> ?b OPTIONAL {?b <urn:q> ?c}}",422)]:
+                assert "error" in request("/query/",{"database":"demo","sparql":sparql},expected=code)
+            request("/query/",{"database":"demo","sparql":q4,"wait_ms":1},expected=400)
+        finally:
+            moved.rename(graph)
+        bad=imports/"bad.nt";bad.write_text('<urn:s> <urn:p> "truncated before dot"\n')
+        b=request("/load_db/",{"database":"demo","source":{"format":"ntriples","uri":bad.as_uri()}},expected=202)
+        assert wait("/load_db/?load_id="+b["load_id"],{"failed","ready"})["status"]=="failed"
+        assert query(q4,2)["version"]==version
+        env["PSPARQL_QUERY_CAPACITY"]="1"
+        service("restart")
+        assert wait("/load_db/?database=demo",{"ready"})["active_version"]==version
+        assert query(q3,4)["version"]==version
+        # Retries reuse existing jobs even when the only execution slot is occupied.
+        rank=rank_pid(marker)
+        os.kill(rank,signal.SIGSTOP)
+        with ThreadPoolExecutor(2) as pool:
+            try:
+                first=pool.submit(query,q3,4,key="capacity-retry")
+                end=time.monotonic()+10
+                with sqlite3.connect(str(state/"catalog.sqlite")) as db:
+                    while not db.execute("SELECT 1 FROM jobs WHERE idem='capacity-retry' AND status='running'").fetchone():
+                        assert time.monotonic()<end
+                        time.sleep(.05)
+                duplicate=pool.submit(request,"/query/",{"database":"demo","sparql":q3,"result_mode":"count"},"capacity-retry")
+                query(q4,2,key="shared-query")
+                request("/query/",{"database":"demo","sparql":q3},expected=429)
+            finally:
+                os.kill(rank,signal.SIGCONT)
+            assert first.result()["query_id"]==duplicate.result()["query_id"]
+        b=request("/load_db/",{"database":"copy","source":{"format":"psparql_snapshot","uri":check["manifest_uri"]}},expected=202)
+        assert wait("/load_db/?load_id="+b["load_id"],{"failed","ready"})["status"]=="ready"
+        assert request("/query/",{"database":"copy","sparql":q4})["match_count"]=="2"
+        broken = imports/"invalid";shutil.copytree(marker,broken)
+        with sqlite3.connect(str(broken/"terms.sqlite")) as db:
+            db.executescript("ALTER TABLE terms RENAME TO old; CREATE TABLE terms(ns,id); INSERT INTO terms SELECT ns,id FROM old; DROP TABLE old;")
+        m=json.loads((broken/"manifest.json").read_text())
+        m["dictionary"]["sha256"]=hashlib.sha256((broken/"terms.sqlite").read_bytes()).hexdigest()
+        (broken/"manifest.json").write_text(json.dumps(m))
+        failure=request("/load_db/",{"database":"demo","source":{"format":"psparql_snapshot","uri":(broken/"manifest.json").as_uri()}},expected=202)
+        assert wait("/load_db/?load_id="+failure["load_id"],{"failed","ready"})["error"]["code"]=="SNAPSHOT_MISMATCH"
+        assert query(q4,2)["version"]==version
+        v2=imports/"small.nt";v2.write_text('<urn:user> <urn:p> "v2" .\n')
+        b=request("/load_db/",{"database":"demo","source":{"format":"ntriples","uri":v2.as_uri()}},expected=202)
+        assert wait("/load_db/?load_id="+b["load_id"],{"failed","ready"})["status"]=="ready"
+        request("/query/",{"database":"demo","version":version,"sparql":q4},expected=409)
+        assert query(q4,2,key="shared-query")["version"]==version
+        assert query(q4,0)["version"]==b["version"]
+        # Kill the controller while rank 0 is stopped inside a synchronous request.
+        current = state/"snapshots"/"demo"/b["version"]
+        rank = rank_pid(current)
+        os.kill(rank, signal.SIGSTOP)
+        live_text='SELECT * WHERE {?a <urn:p> ?v}'
+        with ThreadPoolExecutor(1) as pool:
+            try:
+                call=pool.submit(query,live_text,1,key="crash-query")
+                end=time.monotonic()+12
+                with sqlite3.connect(str(state/"catalog.sqlite")) as db:
+                    while not db.execute("SELECT 1 FROM jobs WHERE idem='crash-query' AND status='running'").fetchone():
+                        assert time.monotonic()<end
+                        time.sleep(.05)
+                os.kill(int((state/"service.pid").read_text()),signal.SIGKILL)
+                try: call.result(timeout=10)
+                except subprocess.CalledProcessError: pass
+                else: raise AssertionError("Controller did not drop the active HTTP connection")
+            finally:
+                try: os.kill(rank,signal.SIGCONT)
+                except ProcessLookupError: pass
+        service("start")
+        assert wait("/load_db/?database=demo",{"ready"})["active_version"]==b["version"]
+        assert rank_pid(current)!=rank
+        stat=Path(f"/proc/{rank}/stat")
+        assert not stat.exists() or stat.read_text().split(") ",1)[1].startswith("Z")
+        assert request("/query/",{"database":"demo","sparql":live_text},"crash-query",503)["error"]["code"]=="ENGINE_RESTARTED"
+        query('SELECT * WHERE {?a <urn:p> ?v}',1)
+        # Restoring a changed file set under the same version must not publish it as ready.
+        service("stop")
+        foreign=current/"graph"/"foreign";foreign.write_text("1 1 1 1 1\n")
+        before=(state/"service.log").stat().st_size
+        service("start")
+        end=time.monotonic()+12
+        while "shard inventory changed" not in (state/"service.log").read_text()[before:]:
+            assert time.monotonic()<end
+            time.sleep(.1)
+        assert request("/load_db/?database=demo")["status"]=="recovering"
+        foreign.unlink()
+        wait("/load_db/?database=demo",{"ready"})
+        query(live_text,1)
+        assert len(list(sqlite3.connect(str(state/"catalog.sqlite")).execute("SELECT * FROM databases")))==2
+        print("curl, concurrent numeric counts, hot graph reuse, idempotency, snapshot import, restart and recovery passed",
+              flush=True)
+    finally:
+        service("stop",False)
+    assert service("status",False).returncode==3
+    env["PSPARQL_MAX_DATABASES"]="1"
+    assert service("start",False).returncode!=0
+    assert "Set PSPARQL_MAX_DATABASES to at least 2" in (state/"service.log").read_text()
+    assert service("status",False).returncode==3
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="psparql-http-test-") as name:
+        test(Path(name))

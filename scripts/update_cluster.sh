@@ -4,6 +4,7 @@ set -euo pipefail
 
 repo=${PSPARQL_REPO:-"$HOME/PSParQL-revise"}
 hosts=${PSPARQL_HOSTS:-"$HOME/hosts12"}
+ranks=${PSPARQL_RANKS:-12}
 cd -- "$repo"
 app="$(pwd -P)/app_gmatch"
 [[ -x "$app/run_psparql.sh" ]] || { echo "Missing site launcher: $app/run_psparql.sh" >&2; exit 1; }
@@ -13,12 +14,28 @@ export HADOOP_HOME=${HADOOP_HOME:-/opt/hadoop}
 export JAVA_HOME=${JAVA_HOME:-/usr/lib/jvm/java-8-openjdk-amd64}
 export MPICH_HOME=${MPICH_HOME:-/opt/mpich}
 export PATH="$MPICH_HOME/bin:$PATH"
-export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$HADOOP_HOME/lib/native:$JAVA_HOME/jre/lib/amd64/server:$MPICH_HOME/lib"
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$HADOOP_HOME/lib/native:$JAVA_HOME/jre/lib/amd64/server:$JAVA_HOME/lib/server:$MPICH_HOME/lib"
 
-git fetch origin refs/heads/revise:refs/remotes/origin/revise
-target=$(git rev-parse refs/remotes/origin/revise)
-if [[ $(git symbolic-ref --quiet --short HEAD || true) != revise ]]; then
-    git checkout revise
+verify='cd "$1" && test -x run && test -x run_psparql.sh && printf "%s\n" "$2" | sha256sum --check --status'
+check_cluster() {
+    "${PSPARQL_MPIEXEC:-mpiexec}" -f "$hosts" -n "$ranks" /bin/bash -c "$verify" _ "$app" "$manifest"
+}
+if [[ ${1:-} == --verify && $# == 1 ]]; then
+    manifest=$(cd "$app" && sha256sum run run.profiles)
+    check_cluster
+    exit
+fi
+if [[ ${1:-} == --current && $# == 1 ]]; then
+    target=$(git rev-parse HEAD)
+elif [[ $# == 0 ]]; then
+    git fetch origin refs/heads/revise:refs/remotes/origin/revise
+    target=$(git rev-parse refs/remotes/origin/revise)
+    if [[ $(git symbolic-ref --quiet --short HEAD || true) != revise ]]; then
+        git checkout revise
+    fi
+else
+    echo "usage: update_cluster.sh [--current|--verify]" >&2
+    exit 2
 fi
 git merge-base --is-ancestor HEAD "$target" || {
     echo "Local revise has commits outside origin/revise. Check git status before updating." >&2
@@ -56,8 +73,13 @@ cleanup() {
 trap cleanup EXIT
 
 # A failed compilation leaves the installed engine in place.
-mkdir "$stage/build"
-git archive "$target" app_gmatch system | tar -x -C "$stage/build"
+mkdir -p "$stage/build/app_gmatch"
+if [[ ${1:-} == --current ]]; then
+    cp -a system "$stage/build/system"
+    cp app_gmatch/{run.cpp,Makefile,*.h} "$stage/build/app_gmatch/"
+else
+    git archive "$target" app_gmatch system | tar -x -C "$stage/build"
+fi
 make -B -C "$stage/build/app_gmatch" run
 
 # Keep cluster-generated files when the incoming commit retires them. Adopt
@@ -79,7 +101,7 @@ while IFS= read -r -d '' change && IFS= read -r -d '' path; do
     saved+=("$path")
     mv -- "$path" "$stage/local/$path"
 done < "$stage/paths"
-git -c merge.autoStash=false merge --ff-only "$target"
+if [[ ${1:-} != --current ]]; then git -c merge.autoStash=false merge --ff-only "$target"; fi
 restore_local_files
 
 # Rename on the target filesystem so a running process keeps its old inode.
@@ -89,10 +111,6 @@ if ! install -m 755 "$stage/build/app_gmatch/run" "$binary" || ! mv -f -- "$bina
     exit 1
 fi
 manifest=$(cd "$app" && sha256sum run run.profiles)
-verify='cd "$1" && test -x run && test -x run_psparql.sh && printf "%s\n" "$2" | sha256sum --check --status'
-check_cluster() {
-    mpiexec -f "$hosts" -n 12 /bin/bash -c "$verify" _ "$app" "$manifest"
-}
 
 if ! check_cluster; then
     # Independent container filesystems receive the master's build over SSH.
@@ -121,4 +139,5 @@ if ! check_cluster; then
     done < "$stage/hosts"
     check_cluster
 fi
-printf 'PSParQL revise %s ready on all 12 MPI ranks.\n' "$target"
+if [[ ${1:-} == --current ]]; then target="working tree based on $target"; fi
+printf 'PSParQL %s ready on all %s MPI ranks.\n' "$target" "$ranks"

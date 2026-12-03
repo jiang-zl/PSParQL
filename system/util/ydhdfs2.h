@@ -38,8 +38,13 @@ using namespace std;
 hdfsFS getHdfsFS()
 {
 	hdfsBuilder * bld = hdfsNewBuilder();
-	hdfsBuilderSetNameNode(bld, "master");
-	hdfsBuilderSetNameNodePort(bld, 9000);
+	const char *endpoint = getenv("PSPARQL_HDFS_URI");
+	if (endpoint && *endpoint) {
+		hdfsBuilderSetNameNode(bld, endpoint);
+	} else {
+		hdfsBuilderSetNameNode(bld, "master");
+		hdfsBuilderSetNameNodePort(bld, 9000);
+	}
 	hdfsFS fs = hdfsBuilderConnect(bld);
 	if(!fs) {
 		fprintf(stderr, "Failed to connect to HDFS!\n");
@@ -64,7 +69,7 @@ hdfsFS getlocalFS()
 
 hdfsFile getRHandle(const char* path, hdfsFS fs)
 {
-    hdfsFile hdl = hdfsOpenFile(fs, path, O_RDONLY | O_CREAT, 0, 0, 0);
+    hdfsFile hdl = hdfsOpenFile(fs, path, O_RDONLY, 0, 0, 0);
     if (!hdl) {
         fprintf(stderr, "Failed to open %s for reading!\n", path);
         exit(-1);
@@ -154,8 +159,8 @@ struct LineReader {
             exit(-1);
         }
         bufPos = 0;
-        if (bufSize < HDFS_BUF_SIZE)
-            fileEnd = true;
+        // HDFS can return a short read before the last block of the file.
+        fileEnd = bufSize == 0;
     }
 
     //user interface

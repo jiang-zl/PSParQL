@@ -69,9 +69,8 @@ public:
   /**
    * 对数据进行聚合并同步
    *
-   * @param sync_is_end 标记是否结束
    **/
-  void agg_sync(bool sync_is_end)
+  void agg_sync()
   {
 
     AggregatorT *agg = (AggregatorT *)global_aggregator;
@@ -104,11 +103,6 @@ public:
         // 将 master 内部的聚合数据与最终的数据进行进行聚合
         FinalT final;            // 最终的聚合结果
         agg->finishFinal(final); // 进行聚合
-        if (sync_is_end)
-        {
-          agg->printFinal(final);
-        } // 结束时，输出最终结果
-
         // cannot set "global_agg=final" since MASTER_RANK works as a slave, and agg->finishFinal() may change
         agg_rwlock.wrlock();
         *((FinalT *)global_agg) = final; // deep copy
@@ -144,7 +138,7 @@ public:
       {
         // cout << "agg_sync_false" << endl;
         // 所有 worker 都处于工作状态，则进行同步
-        agg_sync(false);
+        agg_sync();
         usleep(AGG_SYNC_TIME_GAP); // polling frequency 聚合一次后，空闲一段时间，再进行下一次聚合
       }
     }
@@ -159,7 +153,7 @@ public:
   {
     main_thread.join();
     // cout << "agg_sync_true" << endl;
-    agg_sync(true); // to make sure results of all tasks are aggregated 在销毁聚合器时再进行最后一次聚合，确保所有结果都已经聚合在一起
+    agg_sync(); // Include every finished task in the final reduction.
   }
 };
 
