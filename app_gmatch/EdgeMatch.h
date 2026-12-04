@@ -2,6 +2,7 @@
 #define PSPARQL_EDGE_MATCH_H
 
 #include "graph_matching.h"
+#include "MatchCount.h"
 #include <cstdint>
 #include <iterator>
 
@@ -133,11 +134,12 @@ inline vector<int> domain(const Program &p, int role, const GMatchSubgraph &g) {
 }
 
 class Enumerator {
+  using Count = match_count::Count;
   const Program &p;
   const GMatchSubgraph &g;
   vector<int> binding;
   // Only the prefix variables referenced by the suffix can affect its count.
-  vector<map<vector<int>, size_t>> memo;
+  vector<map<vector<int>, Count>> memo;
   size_t cached = 0;
   vector<map<int, int>> canonical;
   using Row = vector<vector<int>>;
@@ -181,7 +183,7 @@ class Enumerator {
   }
   // An unbound leaf constrained solely by the seed has no equality or edge
   // to the remaining roles. Its row count is an independent multiplicity.
-  size_t factor(int role) {
+  Count factor(int role) {
     if (p.inputs[role].size() == 1) {
       auto in = p.inputs[role][0];
       return g.projections[in.source].at(binding[in.source])[in.slot].size();
@@ -206,7 +208,7 @@ class Enumerator {
     }
     return count;
   }
-  size_t extend(size_t depth) {
+  Count extend(size_t depth) {
 #ifndef PSPARQL_TRACE_BINDINGS
     while (depth < p.roles.size() && p.independent[depth])
       ++depth;
@@ -238,7 +240,7 @@ class Enumerator {
     auto lists = operands(depth);
     if (lists.empty())
       return 0;
-    size_t count = 0;
+    Count count;
 #ifndef PSPARQL_TRACE_BINDINGS
     if (depth + 1 == p.roles.size() && lists.size() == 1 && !p.needs_row(depth))
       count = lists.front()->size();
@@ -250,7 +252,7 @@ class Enumerator {
         if (!matches(lists, id))
           continue;
         binding[depth] = id;
-        count += extend(depth + 1);
+        match_count::sum(count, extend(depth + 1));
       }
     if (!key.empty() && cached < 8192) {
       memo[depth].emplace(std::move(key), count);
@@ -270,23 +272,25 @@ public:
 #endif
   }
   size_t count() {
-    size_t total = 0;
+    Count total;
     for (size_t i = 0; i < g.edge_seeds.size(); i += 2) {
       binding[0] = g.edge_seeds[i];
       if (p.arity == 2)
         binding[1] = g.edge_seeds[i + 1];
-      size_t multiplicity = 1;
+      Count multiplicity = 1;
 #ifndef PSPARQL_TRACE_BINDINGS
       for (int role : p.factors) {
-        multiplicity *= factor(role);
-        if (!multiplicity)
+        multiplicity = match_count::product(multiplicity, factor(role));
+        if (multiplicity.zero())
           break;
       }
 #endif
-      if (multiplicity)
-        total += multiplicity * extend(p.arity);
+      if (!multiplicity.zero())
+        match_count::sum(total, match_count::product(multiplicity, extend(p.arity)));
     }
-    return total;
+    if (total.overflow || total.value > std::numeric_limits<size_t>::max())
+      count_overflow.store(true, std::memory_order_relaxed);
+    return static_cast<size_t>(total.value);
   }
 };
 

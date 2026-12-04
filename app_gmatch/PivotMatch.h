@@ -1,6 +1,7 @@
 #pragma once
 
 #include "GraphCensus.h"
+#include "MatchCount.h"
 #include <algorithm>
 #include <limits>
 #include <map>
@@ -359,26 +360,9 @@ inline void footprint(const Plan &p, const std::vector<Center> &centers, size_t 
   edge_run::accumulate(group);
 }
 
-// A later correlation or independent component can contribute zero even if
-// an earlier subtotal exceeded the public result width.
-struct Count {
-  Word value;
-  bool overflow;
-  Count(Word n = 0, bool over = false) : value(n), overflow(over) {}
-  bool zero() const { return value == 0 && !overflow; }
-};
-inline Count product(Count a, Count b) {
-  if (a.zero() || b.zero()) return 0;
-  if (a.overflow || b.overflow || (b.value > 1 && a.value > std::numeric_limits<Word>::max() / b.value))
-    return Count(0, true);
-  return a.value * b.value;
-}
-inline void sum(Count &total, Count term) {
-  if (total.overflow) return;
-  if (term.overflow || term.value > std::numeric_limits<Word>::max() - total.value)
-    total = Count(0, true);
-  else total.value += term.value;
-}
+using match_count::Count;
+using match_count::product;
+using match_count::sum;
 inline Count leaf_count(const std::vector<int> &leaves, const Lists &lists) {
   Count factor = 1;
   for (int slot : leaves) factor = product(factor, lists[slot].size());

@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mpi.h>
 
 namespace edge_run {
@@ -23,6 +24,15 @@ inline bool is_direct(Mode m) { return m == LocalStar || m == PackedStar || is_p
 static Mode mode = Auto;
 static bool auto_root = false;
 static bool selected_empty = false;
+static std::atomic<bool> count_overflow(false);
+
+// Counts are nonnegative. An overflowing partial sum is also an overflow
+// of the final query result and can be reported after the ranks synchronize.
+inline void add_count(size_t &value, size_t term) {
+  if (term > std::numeric_limits<size_t>::max() - value)
+    count_overflow.store(true, std::memory_order_relaxed);
+  else value += term;
+}
 static int batch = 4096;
 static bool stats = false;
 static bool footprints = false;

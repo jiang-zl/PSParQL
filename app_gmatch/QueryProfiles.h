@@ -187,8 +187,10 @@ struct Preview {
 };
 
 inline Policy lookup(const std::vector<GMatchVertex *> &graph,
-                     unsigned long long triples, Preview *preview = nullptr) {
+                     unsigned long long triples, Preview *preview = nullptr,
+                     bool *exact_signature = nullptr) {
   if (preview) *preview = {};
+  if (exact_signature) *exact_signature = false;
   if (key.empty())
     return {};
   std::ifstream input(file);
@@ -252,6 +254,7 @@ inline Policy lookup(const std::vector<GMatchVertex *> &graph,
       if (count == shape.occurrences.end() || count->second != 1)
         continue;
     }
+    if (exact_signature && registered == pattern) *exact_signature = true;
     if (preview) {
       // During input loading the triple count is still unknown. Keep the
       // sparse index if a selectable scale on the preferred layout uses it.

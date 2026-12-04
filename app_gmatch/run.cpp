@@ -20,23 +20,44 @@
 #include "GMatchTrimmer.h"
 #include "GMatchAgg.h"
 #include "GMatchWorker.h"
+#include "ResidentSession.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+static void configure_statistics()
+{
+    int collect = getenv("PSPARQL_STATS") && !strcmp(getenv("PSPARQL_STATS"), "1");
+    MPI_Bcast(&collect, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    const char *scope = getenv("PSPARQL_FOOTPRINT");
+    int footprint = scope && !strcmp(scope, "1") ? 2 : (scope && !strcmp(scope, "tasks"));
+    MPI_Bcast(&footprint, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    edge_run::footprints = footprint != 0;
+    edge_run::global_footprint = footprint == 2;
+    edge_run::stats = collect || footprint;
+}
+
 int main(int argc, char *argv[])
 {
     init_worker(&argc, &argv);
+    const bool serve = argc > 1 && !std::strcmp(argv[1], "--serve");
     const bool check_profile = argc > 1 && !std::strcmp(argv[1], "--check-profile");
-    if (argc < 4 || argc > 6 || (check_profile && argc != 4) || atoi(argv[3]) < 1) {
+    if (argc < 4 || argc > 6 || (serve && argc != 5) || (check_profile && argc != 4) || atoi(argv[3]) < 1) {
         if (!_my_rank) {
             std::fprintf(stderr, "usage: run DATA QUERY THREADS [MODE] [batch size 1..4096]\n"
+                                 "       run --serve DATA THREADS SOCKET_PATH\n"
                                  "       run --check-profile QUERY THREADS\nModes:");
             for (const char *name : edge_run::mode_names) std::fprintf(stderr, " %s", name);
             std::fputc('\n', stderr);
         }
         worker_finalize();
         return 2;
+    }
+    if (serve) {
+        configure_statistics();
+        int status = resident::serve(argv[0], argv[2], atoi(argv[3]), argv[4]);
+        worker_finalize();
+        return status;
     }
     if (argc == 4) query_profiles::start(argv[0], argv[2]);
     if (check_profile) {
@@ -68,14 +89,7 @@ int main(int argc, char *argv[])
         worker_finalize();
         return 2;
     }
-    int collect = getenv("PSPARQL_STATS") && !strcmp(getenv("PSPARQL_STATS"), "1");
-    MPI_Bcast(&collect, 1, MPI_INT, 0, MPI_COMM_WORLD);
-    const char *scope = getenv("PSPARQL_FOOTPRINT");
-    int footprint = scope && !strcmp(scope, "1") ? 2 : (scope && !strcmp(scope, "tasks"));
-    MPI_Bcast(&footprint, 1, MPI_INT, 0, MPI_COMM_WORLD);
-    edge_run::footprints = footprint != 0;
-    edge_run::global_footprint = footprint == 2;
-    edge_run::stats = collect || footprint;
+    configure_statistics();
     WorkerParams param;
     param.input_path = argv[1]; // the path of data graph in HDFS
     param.query_graph_path = argv[2]; // the path of query graph in HDFS
@@ -87,14 +101,15 @@ int main(int argc, char *argv[])
     param.force_write = true;
     param.native_dispatcher = false;
     //------
-    GMatchTrimmer trimmer;
-    GMatchAgg aggregator;
-    GMatchWorker worker(thread_num);
-    // worker.setTrimmer(&trimmer);
-    worker.setAggregator(&aggregator);
-    worker.run(param);
-    edge_run::finish_footprints();
-    edge_run::report(_my_rank);
+    bool ok;
+    {
+        GMatchAgg aggregator;
+        GMatchWorker worker(thread_num);
+        worker.setAggregator(&aggregator);
+        ok = worker.run(param);
+        edge_run::finish_footprints();
+        edge_run::report(_my_rank);
+    }
     worker_finalize();
-    return 0;
+    return ok ? 0 : 2;
 }
