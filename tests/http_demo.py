@@ -61,12 +61,18 @@ def test(tmp):
             assert "results" not in result
         else:
             assert isinstance(result["results"], list)
+            assert len(result["results"]) == int(result["match_count"]) == count
+            assert all(name.startswith("?") for name in result["variables"])
             assert all(list(row) == result["variables"] for row in result["results"])
         return result
     raw = imports/"raw"; raw.mkdir()
     shutil.copyfile(API/"demo.nt", raw/"a.nt")
     (raw/"b.nt").write_text((API/"demo.nt").read_text().splitlines()[0]+'\n_:x <urn:p> "x"@EN .\n')
     with (raw/"a.nt").open("a") as f:
+        yago = "http://yago-knowledge.org/resource/"
+        for predicate, value in (("hasAcademicAdvisor","<urn:bob>"),("hasGivenName",'"Alice"'),
+                                 ("hasFamilyName",'"Jones"'),("hasFamilyName",'"Smith"')):
+            f.write(f"<urn:alice> <{yago}{predicate}> {value} .\n")
         f.write('_:x <urn:p> "x"@en .\n<urn:item> <urn:id> "01"^^<http://www.w3.org/2001/XMLSchema#integer> .\n')
         f.write('<urn:course> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://swat.cse.lehigh.edu/onto/univ-bench.owl#Course> .\n'
                 '<urn:course> <http://swat.cse.lehigh.edu/onto/univ-bench.owl#name> "Course" .\n'
@@ -93,41 +99,46 @@ def test(tmp):
         # An entire session can answer even after its encoded graph disappears.
         graph=marker/"graph"; moved=marker/"test-away";graph.rename(moved)
         try:
+            for number in (1, 2):
+                sparql = (REPO/f"benchmarks/queries/yago2/{number}.rq").read_text()
+                rows = query(sparql,2)["results"]
+                assert sorted((r["?GivenName"],r["?FamilyName"]) for r in rows) == [("Alice","Jones"),("Alice","Smith")]
+                query(sparql,2,result_mode="count")
             assert query(q4,2,result_mode="count",host=host)["plan"]["mode"]=="yago-reciprocal"
             couples = query(q4,2,host=host)
-            assert couples["variables"] == ["name1","name2"]
-            assert sorted((r["name1"],r["name2"]) for r in couples["results"]) == [("Alice","Bob"),("Bob","Alice")]
+            assert couples["variables"] == ["?name1","?name2"]
+            assert sorted((r["?name1"],r["?name2"]) for r in couples["results"]) == [("Alice","Bob"),("Bob","Alice")]
             people = query("SELECT ?person ?name WHERE { ?person <http://yago-knowledge.org/resource/hasPreferredName> ?name }",2)
-            assert sorted((r["person"],r["name"]) for r in people["results"]) == [("urn:alice","Alice"),("urn:bob","Bob")]
-            assert query("SELECT ?x WHERE {?x <urn:r> ?x}",1)["results"] == [{"x":"urn:l"}]
+            assert sorted((r["?person"],r["?name"]) for r in people["results"]) == [("urn:alice","Alice"),("urn:bob","Bob")]
+            assert query("SELECT ?x WHERE {?x <urn:r> ?x}",1)["results"] == [{"?x":"urn:l"}]
             parallel = query("SELECT ?y ?x WHERE {?x <urn:r> ?y . ?x <urn:second> ?y}",1)
-            assert parallel["results"] == [{"y":"urn:r1","x":"urn:l"}]
+            assert parallel["results"] == [{"?y":"urn:r1","?x":"urn:l"}]
             coactors = query(q3,4)["results"]
-            assert {(r["name1"],r["name2"]) for r in coactors} == {(a,b) for a in ("Alice","Bob") for b in ("Alice","Bob")}
+            assert {(r["?name1"],r["?name2"]) for r in coactors} == {(a,b) for a in ("Alice","Bob") for b in ("Alice","Bob")}
             assert len(coactors) == 4
             label_q = "SELECT ?t WHERE { ?s <urn:label> ?t }"
-            assert query(label_q,3)["results"] == [{"t":"Same"}]*3
+            assert query(label_q,3)["results"] == [{"?t":"Same"}]*3
             distinct_q = label_q.replace("SELECT","SELECT DISTINCT")
-            assert {r["t"] for r in query(distinct_q,2,term_format="ntriples")["results"]} == {'"Same"@en','"Same"@fr'}
-            assert query(distinct_q+" OFFSET 1 LIMIT 1",1)["results"] == [{"t":"Same"}]
+            assert {r["?t"] for r in query(distinct_q,2,term_format="ntriples")["results"]} == {'"Same"@en','"Same"@fr'}
+            assert query(distinct_q+" OFFSET 1 LIMIT 1",1)["results"] == [{"?t":"Same"}]
             query(distinct_q+" OFFSET 1 LIMIT 1",1,result_mode="count")
             name_pat = "?p <urn:unicode> ?name"
             assert query(f"SELECT (?name AS ?姓名) ?p ?absent WHERE {{ {name_pat} }}",1)["results"] == [
-                {"姓名":'雪\nA\t"B"\\C', "p":"urn:人", "absent":None}]
-            assert query(f"SELECT * WHERE {{ {name_pat} }}",1)["variables"] == ["p","name"]
-            assert query("SELECT * WHERE { _:hidden <urn:p> ?label }",2)["results"] == [{"label":"x"}]*2
+                {"?姓名":'雪\nA\t"B"\\C', "?p":"urn:人", "?absent":None}]
+            assert query(f"SELECT * WHERE {{ {name_pat} }}",1)["variables"] == ["?p","?name"]
+            assert query("SELECT * WHERE { _:hidden <urn:p> ?label }",2)["results"] == [{"?label":"x"}]*2
             ground_projection='SELECT * WHERE { _:hidden <urn:p> "x"@en }'
             assert query(ground_projection,2)["results"] == [{},{}]
             assert query(ground_projection.replace("SELECT", "SELECT DISTINCT"),1)["results"] == [{}]
             scoped = query('SELECT ?x WHERE { ?x <urn:p> "x"@en }',2)["results"]
-            assert len({r["x"] for r in scoped if r["x"].startswith("_:")}) == 2
+            assert len({r["?x"] for r in scoped if r["?x"].startswith("_:")}) == 2
             assert query("SELECT * WHERE { <urn:hub> <urn:choice> <urn:v1> }",1)["results"] == [{}]
             assert query("SELECT ?x WHERE { ?x <urn:absent> ?v }",0)["results"] == []
             assert query("SELECT ?v WHERE { <urn:alice> <urn:choice> ?v }",0)["results"] == []
-            assert query("SELECT (COUNT(*) AS ?total) WHERE { ?x <urn:absent> ?v }",0)["results"] == [{"total":"0"}]
-            assert query("SELECT ?id WHERE { <urn:item> <urn:id> ?id }",1)["results"] == [{"id":"01"}]
+            assert query("SELECT (COUNT(*) AS ?total) WHERE { ?x <urn:absent> ?v }",1)["results"] == [{"?total":"0"}]
+            assert query("SELECT ?id WHERE { <urn:item> <urn:id> ?id }",1)["results"] == [{"?id":"01"}]
             assert query("SELECT ?id WHERE { <urn:item> <urn:id> ?id }",1,term_format="ntriples")["results"] == [
-                {"id":'"01"^^<http://www.w3.org/2001/XMLSchema#integer>'}]
+                {"?id":'"01"^^<http://www.w3.org/2001/XMLSchema#integer>'}]
             assert query(q4+" LIMIT 0",0)["results"] == []
             assert query(q4+" OFFSET 5",0)["results"] == []
             ub='PREFIX ub: <http://swat.cse.lehigh.edu/onto/univ-bench.owl#> '
@@ -139,13 +150,17 @@ def test(tmp):
             assert request("/query/",{"database":"demo","sparql":fan(16),"result_mode":"count"},expected=500)["error"]["code"]=="COUNT_OVERFLOW"
             assert len(query(fan(16)+" LIMIT 2 OFFSET 1",2)["results"]) == 2
             limited_distinct = fan(16).replace("SELECT *", "SELECT DISTINCT ?v0")
-            assert len({r["v0"] for r in query(limited_distinct+" LIMIT 2",2)["results"]}) == 2
+            assert len({r["?v0"] for r in query(limited_distinct+" LIMIT 2",2)["results"]}) == 2
             assert len(query(limited_distinct+" OFFSET 1 LIMIT 1",1)["results"]) == 1
             query(fan(16).replace("SELECT *","SELECT DISTINCT *")+" LIMIT 50000",50000,result_mode="count")
             projected=query(fan(4).replace("SELECT *", "SELECT ?v0"),16**4)
-            assert Counter(r["v0"] for r in projected["results"]) == {f"urn:v{i}":16**3 for i in range(16)}
+            assert Counter(r["?v0"] for r in projected["results"]) == {f"urn:v{i}":16**3 for i in range(16)}
             assert request("/query/?query_id="+projected["query_id"]) == projected
-            query('SELECT (COUNT(*) AS ?n) WHERE { ?x <urn:p> "x"@en }',2)
+            aggregate = 'SELECT (COUNT(*) AS ?n) WHERE { ?x <urn:p> "x"@en }'
+            assert query(aggregate,1)["results"] == [{"?n":"2"}]
+            assert query(aggregate,1,term_format="ntriples")["results"] == [
+                {"?n":'"2"^^<http://www.w3.org/2001/XMLSchema#integer>'}]
+            query(aggregate,2,result_mode="count")
             query('SELECT * WHERE { ?x <urn:id> "1"^^<http://www.w3.org/2001/XMLSchema#integer> }',0)
             assert query('SELECT * WHERE { ?x <urn:unknown> ?y }',0)["plan"]["mode"]=="empty"
             with ThreadPoolExecutor(6) as pool:
@@ -202,11 +217,32 @@ def test(tmp):
             db.execute("INSERT INTO jobs(id,kind,db,version,status,idem,fingerprint,details) VALUES(?,?,?,?,?,?,?,?)",
                        ("q_legacy","query","demo",version,"succeeded","legacy-count",old_hash,
                         json.dumps({"match_count":"2","plan":{"source":"family","mode":"yago-reciprocal","profile":"YAGO_Q4"}})))
+            # A pre-upgrade bindings job must also replay under the current
+            # response contract, with no need to run its graph query again.
+            old_body = b'[{"name1":"Alice","name2":"Bob"},{"name1":"Bob","name2":"Alice"}]'
+            (state/"results"/"q_old_rows.json").write_bytes(old_body)
+            old_details = {"result_mode":"bindings","variables":["name1","name2"],"term_format":"value",
+                           "match_count":"2","_result_bytes":len(old_body),"plan":couples["plan"]}
+            db.execute("""INSERT INTO jobs SELECT 'q_old_rows',kind,db,version,status,'old-rows',fingerprint,?
+                          FROM jobs WHERE idem='shared-query'""", (json.dumps(old_details),))
         service("restart")
         assert wait("/load_db/?database=demo",{"ready"})["active_version"]==version
         legacy = request("/query/",{"database":"demo","sparql":q4},"legacy-count")
         assert legacy["query_id"] == "q_legacy" and "results" not in legacy
         request("/query/",{"database":"demo","sparql":q4,"result_mode":"bindings"},"legacy-count",409)
+        old_result = request("/query/?query_id=q_old_rows")
+        assert old_result["variables"] == ["?name1","?name2"]
+        assert old_result["results"] == [{"?name1":"Alice","?name2":"Bob"},{"?name1":"Bob","?name2":"Alice"}]
+        assert old_result == query(q4,2,key="old-rows")
+        # A different array can occupy exactly the original number of bytes.
+        file = state/"results"/(result["query_id"]+".json")
+        original = file.read_bytes()
+        try:
+            file.write_bytes(b"[{}]".ljust(len(original)))
+            assert request("/query/?query_id="+result["query_id"],expected=500)["error"]["code"] == "RESULT_UNAVAILABLE"
+            assert request("/query/",{"database":"demo","sparql":q4},"shared-query",500)["error"]["code"] == "RESULT_UNAVAILABLE"
+        finally:
+            file.write_bytes(original)
         assert query(q3,4)["version"]==version
         # Retries reuse existing jobs even when the only execution slot is occupied.
         rank=rank_pid(marker)

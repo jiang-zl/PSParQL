@@ -1,7 +1,7 @@
 openapi: 3.1.1
 info:
   title: PSParQL HTTP API
-  version: 2.0.0
+  version: 3.0.0
   description: 加载不可变数据库版本，同步执行 SELECT 并返回投影行，也可显式只取计数。
 
 paths:
@@ -108,9 +108,9 @@ paths:
                 status: succeeded
                 result_mode: bindings
                 term_format: value
-                variables: [n1, n2]
+                variables: ['?n1', '?n2']
                 match_count: '2'
-                results: [{n1: Alice, n2: Bob}, {n1: Bob, n2: Alice}]
+                results: [{'?n1': Alice, '?n2': Bob}, {'?n1': Bob, '?n2': Alice}]
                 plan: { source: family, profile: YAGO_Q4, mode: root }
         '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
@@ -189,6 +189,7 @@ components:
         application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } }
   schemas:
     Identifier: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$' }
+    VariableName: { type: string, pattern: '^\?.+$', description: 带问号前缀的投影变量名或别名 }
     LoadRequest:
       type: object
       additionalProperties: false
@@ -278,15 +279,16 @@ components:
         database: { $ref: '#/components/schemas/Identifier' }
         version: { $ref: '#/components/schemas/Identifier' }
         status: { type: string, enum: [queued, running, succeeded, failed] }
-        match_count: { type: string, pattern: '^(0|[1-9][0-9]*)$', description: 普通 SELECT 返回投影和切片后的行数，COUNT(*) 返回聚合值 }
+        match_count: { type: string, pattern: '^(0|[1-9][0-9]*)$', description: 有 results 时恒等于列表长度。COUNT(*) 返回一行且聚合值在该行内。显式 count 模式继续返回原生计数。 }
         result_mode: { type: string, enum: [bindings, count] }
         term_format: { $ref: '#/components/schemas/TermFormat' }
-        variables: { type: array, uniqueItems: true, items: { type: string }, description: SELECT 输出列名，保留列顺序 }
+        variables: { type: array, uniqueItems: true, items: { $ref: '#/components/schemas/VariableName' }, description: SELECT 输出列名，保留问号与列顺序 }
         results:
           type: array
-          description: 每个对象是一行，键为 variables 中的字段名。普通 SELECT 未命中返回空数组。
+          description: 每个对象是一行，键与 variables 中带问号的字段名一致。普通 SELECT 未命中返回空数组。
           items:
             type: object
+            propertyNames: { $ref: '#/components/schemas/VariableName' }
             additionalProperties: { type: [string, 'null'] }
         plan: { $ref: '#/components/schemas/Plan' }
         error: { $ref: '#/components/schemas/Error' }
