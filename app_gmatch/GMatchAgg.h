@@ -2,6 +2,7 @@
 #define GMATCHAGG_H_
 
 #include "subg-dev.h"
+#include "BindingSink.h"
 
 /**
  * 统计子图匹配的数量
@@ -92,7 +93,7 @@ public:
 
   virtual void printFinal_udf(const hash_map<VertexID, size_t> &result)
   {
-    if (_my_rank == MASTER_RANK)
+    if (_my_rank == MASTER_RANK && !binding_rows::current)
     {
       const auto &plans = *static_cast<const hash_map<VertexID, QueryPlanVertexVecList> *>(global_query_plan_vertex_order_list);
       for (const auto &plan : plans)

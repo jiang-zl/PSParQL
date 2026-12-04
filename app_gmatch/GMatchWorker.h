@@ -92,6 +92,7 @@ class GMatchWorker : public Worker<GMatchComper>
     MPI_Allreduce(MPI_IN_PLACE, &dictionary, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     if (!dictionary) return;
     if (anchor.found && !anchor.degree) { edge_run::selected_empty = true; return; }
+    if (binding_rows::current) return;
     if (local_star::compile(graph, star)) {
       edge_run::mode = edge_run::LocalStar;
       general_direct = true;
@@ -1109,6 +1110,9 @@ public:
       fixed_anchor = query_profiles::choose_anchor(runtime, vec, query_graph_table, local_table,
                                                    query_profiles::query_predicates, single_query, root_from, root_to);
       if (!runtime.hit && single_query) choose_general_operator(vec, *root_from, *root_to, fixed_anchor);
+      // The root matcher can emit every role of a binding. Count-only
+      // operators may replace whole branches with scalar multiplicities.
+      if (binding_rows::current) edge_run::mode = edge_run::Root;
       query_profiles::report(runtime, *root_from, *root_to);
     }
 
@@ -1180,6 +1184,7 @@ public:
 
     if (!runtime.hit && (filter_input_edges || resident_index) && !general_direct && !edge_run::selected_empty)
       general_query::order_levels(order_list, root_to->id, query_profiles::query_predicates);
+    if (binding_rows::current) binding_rows::current->order_projection(order_list);
 
     // 生成查询计划
     for (int i = 0; i < order_list.size(); i++)
@@ -1254,6 +1259,7 @@ public:
 #endif
 
     edge_run::apply_grouping_control(single_query);
+    if (binding_rows::current) binding_rows::current->set_plan(plan_list);
     if (edge_run::mode != edge_run::Root && !edge_run::selected_empty) {
       const AdjItem *anchor = nullptr;
       auto frequency = [&](int predicate) {

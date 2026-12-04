@@ -68,6 +68,9 @@ prepare() {
         fi
     fi
     need "$PSPARQL_CONVERTER"
+    if [[ $(printf '%s\n' '"ok"' | "$PSPARQL_CONVERTER" --values) != "2:ok" ]]; then
+        echo 'Rebuild data_proc with SELECT value decoding support' >&2; return 1
+    fi
     if [[ $PSPARQL_FS == local ]]; then
         export PSPARQL_RANKS=${PSPARQL_RANKS:-1}
         export PSPARQL_IMPORT_ROOT=${PSPARQL_IMPORT_ROOT:-"$state/imports"}; mkdir -p "$PSPARQL_IMPORT_ROOT"

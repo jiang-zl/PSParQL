@@ -1,5 +1,6 @@
 """Black-box curl + MPI acceptance test; uses the local-HDFS adapter and private state."""
 from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
 import json
 import hashlib
 import os
@@ -48,9 +49,19 @@ def test(tmp):
         raise AssertionError((path, job))
     q4 = (REPO/"benchmarks/queries/yago2/variants/q4-reciprocal.rq").read_text()
     q3 = (REPO/"benchmarks/queries/yago2/3.rq").read_text()
-    def query(text, count, **kwargs):
-        result = request("/query/", {"database":"demo", "sparql":text}, **kwargs)
-        assert (result["status"],result["match_count"]) == ("succeeded",str(count)),result
+    def query(text, count, result_mode=None, term_format=None, **kwargs):
+        body = {"database":"demo", "sparql":text}
+        if result_mode is not None:
+            body["result_mode"] = result_mode
+        if term_format is not None:
+            body["term_format"] = term_format
+        result = request("/query/", body, **kwargs)
+        assert (result["status"],result["match_count"]) == ("succeeded",str(count)), (result["status"],result["match_count"], count)
+        if result_mode == "count":
+            assert "results" not in result
+        else:
+            assert isinstance(result["results"], list)
+            assert all(list(row) == result["variables"] for row in result["results"])
         return result
     raw = imports/"raw"; raw.mkdir()
     shutil.copyfile(API/"demo.nt", raw/"a.nt")
@@ -62,6 +73,10 @@ def test(tmp):
                 '<urn:course> <urn:other> <http://swat.cse.lehigh.edu/onto/univ-bench.owl#Course> .\n')
         for i in range(16):
             f.write(f'<urn:hub> <urn:choice> <urn:v{i}> .\n')
+        f.write('<urn:a> <urn:label> "Same"@en .\n<urn:a> <urn:label> "Same"@fr .\n'
+                '<urn:b> <urn:label> "Same"@en .\n<urn:人> <urn:unicode> "雪\\nA\\t\\"B\\"\\\\C" .\n')
+        f.write('<urn:l> <urn:r> <urn:r1> .\n<urn:r1> <urn:r> <urn:l> .\n<urn:l> <urn:r> <urn:l> .\n'
+                '<urn:alone> <urn:r> <urn:l> .\n<urn:l> <urn:second> <urn:r1> .\n')
     payload = {"database":"demo","source":{"format":"ntriples","uri":raw.as_uri()}}
     try:
         service("start"); service("start"); service("status")
@@ -78,15 +93,58 @@ def test(tmp):
         # An entire session can answer even after its encoded graph disappears.
         graph=marker/"graph"; moved=marker/"test-away";graph.rename(moved)
         try:
-            assert query(q4,2,host=host)["plan"]["mode"]=="yago-reciprocal"
-            query(q3,4)
+            assert query(q4,2,result_mode="count",host=host)["plan"]["mode"]=="yago-reciprocal"
+            couples = query(q4,2,host=host)
+            assert couples["variables"] == ["name1","name2"]
+            assert sorted((r["name1"],r["name2"]) for r in couples["results"]) == [("Alice","Bob"),("Bob","Alice")]
+            people = query("SELECT ?person ?name WHERE { ?person <http://yago-knowledge.org/resource/hasPreferredName> ?name }",2)
+            assert sorted((r["person"],r["name"]) for r in people["results"]) == [("urn:alice","Alice"),("urn:bob","Bob")]
+            assert query("SELECT ?x WHERE {?x <urn:r> ?x}",1)["results"] == [{"x":"urn:l"}]
+            parallel = query("SELECT ?y ?x WHERE {?x <urn:r> ?y . ?x <urn:second> ?y}",1)
+            assert parallel["results"] == [{"y":"urn:r1","x":"urn:l"}]
+            coactors = query(q3,4)["results"]
+            assert {(r["name1"],r["name2"]) for r in coactors} == {(a,b) for a in ("Alice","Bob") for b in ("Alice","Bob")}
+            assert len(coactors) == 4
+            label_q = "SELECT ?t WHERE { ?s <urn:label> ?t }"
+            assert query(label_q,3)["results"] == [{"t":"Same"}]*3
+            distinct_q = label_q.replace("SELECT","SELECT DISTINCT")
+            assert {r["t"] for r in query(distinct_q,2,term_format="ntriples")["results"]} == {'"Same"@en','"Same"@fr'}
+            assert query(distinct_q+" OFFSET 1 LIMIT 1",1)["results"] == [{"t":"Same"}]
+            query(distinct_q+" OFFSET 1 LIMIT 1",1,result_mode="count")
+            name_pat = "?p <urn:unicode> ?name"
+            assert query(f"SELECT (?name AS ?姓名) ?p ?absent WHERE {{ {name_pat} }}",1)["results"] == [
+                {"姓名":'雪\nA\t"B"\\C', "p":"urn:人", "absent":None}]
+            assert query(f"SELECT * WHERE {{ {name_pat} }}",1)["variables"] == ["p","name"]
+            assert query("SELECT * WHERE { _:hidden <urn:p> ?label }",2)["results"] == [{"label":"x"}]*2
+            ground_projection='SELECT * WHERE { _:hidden <urn:p> "x"@en }'
+            assert query(ground_projection,2)["results"] == [{},{}]
+            assert query(ground_projection.replace("SELECT", "SELECT DISTINCT"),1)["results"] == [{}]
+            scoped = query('SELECT ?x WHERE { ?x <urn:p> "x"@en }',2)["results"]
+            assert len({r["x"] for r in scoped if r["x"].startswith("_:")}) == 2
+            assert query("SELECT * WHERE { <urn:hub> <urn:choice> <urn:v1> }",1)["results"] == [{}]
+            assert query("SELECT ?x WHERE { ?x <urn:absent> ?v }",0)["results"] == []
+            assert query("SELECT ?v WHERE { <urn:alice> <urn:choice> ?v }",0)["results"] == []
+            assert query("SELECT (COUNT(*) AS ?total) WHERE { ?x <urn:absent> ?v }",0)["results"] == [{"total":"0"}]
+            assert query("SELECT ?id WHERE { <urn:item> <urn:id> ?id }",1)["results"] == [{"id":"01"}]
+            assert query("SELECT ?id WHERE { <urn:item> <urn:id> ?id }",1,term_format="ntriples")["results"] == [
+                {"id":'"01"^^<http://www.w3.org/2001/XMLSchema#integer>'}]
+            assert query(q4+" LIMIT 0",0)["results"] == []
+            assert query(q4+" OFFSET 5",0)["results"] == []
             ub='PREFIX ub: <http://swat.cse.lehigh.edu/onto/univ-bench.owl#> '
             assert query(ub+'SELECT * WHERE { ?s ub:name ?n . ?s a ub:Course }',1)["plan"]["profile"]=="LUBM_Q2"
             assert query(ub+'SELECT * WHERE { ?s ub:name ?n . ?s <urn:other> ub:Course }',1)["plan"]["source"]=="general"
             def fan(n):
                 return "SELECT * WHERE {"+" ".join(f"<urn:hub> <urn:choice> ?v{i} ." for i in range(n))+"}"
-            query(fan(14), 16**14)
-            assert request("/query/",{"database":"demo","sparql":fan(16)},expected=500)["error"]["code"]=="COUNT_OVERFLOW"
+            query(fan(14), 16**14,result_mode="count")
+            assert request("/query/",{"database":"demo","sparql":fan(16),"result_mode":"count"},expected=500)["error"]["code"]=="COUNT_OVERFLOW"
+            assert len(query(fan(16)+" LIMIT 2 OFFSET 1",2)["results"]) == 2
+            limited_distinct = fan(16).replace("SELECT *", "SELECT DISTINCT ?v0")
+            assert len({r["v0"] for r in query(limited_distinct+" LIMIT 2",2)["results"]}) == 2
+            assert len(query(limited_distinct+" OFFSET 1 LIMIT 1",1)["results"]) == 1
+            query(fan(16).replace("SELECT *","SELECT DISTINCT *")+" LIMIT 50000",50000,result_mode="count")
+            projected=query(fan(4).replace("SELECT *", "SELECT ?v0"),16**4)
+            assert Counter(r["v0"] for r in projected["results"]) == {f"urn:v{i}":16**3 for i in range(16)}
+            assert request("/query/?query_id="+projected["query_id"]) == projected
             query('SELECT (COUNT(*) AS ?n) WHERE { ?x <urn:p> "x"@en }',2)
             query('SELECT * WHERE { ?x <urn:id> "1"^^<http://www.w3.org/2001/XMLSchema#integer> }',0)
             assert query('SELECT * WHERE { ?x <urn:unknown> ?y }',0)["plan"]["mode"]=="empty"
@@ -109,8 +167,23 @@ def test(tmp):
                 assert waiting.result()["status"]=="succeeded"
             result = records[1]
             assert request("/query/?query_id="+result["query_id"])==result
+            # Failure to create AND to remove a partial spool must still leave
+            # a failed job that can be replayed instead of waiting indefinitely.
+            spool = state / "results"
+            saved = state / "results-away"
+            spool.rename(saved)
+            try:
+                spool.write_bytes(b"not a directory")
+                body = {"database":"demo","sparql":q4}
+                failure = request("/query/", body, "bad-spool", 500)
+                assert failure["status"] == "failed" and "results" not in failure
+                assert request("/query/", body, "bad-spool", 500) == failure
+                assert query(q4,2,result_mode="count")["match_count"] == "2"
+            finally:
+                spool.unlink()
+                saved.rename(spool)
             assert (marker/"mpi.log").read_text().count("RESIDENT_GRAPH")==1
-            for sparql,code in [("BAD",400),("SELECT DISTINCT ?x WHERE {?x <urn:p> ?o}",422),
+            for sparql,code in [("BAD",400),("ASK WHERE {?x <urn:p> ?o}",422),
                     ("SELECT * WHERE {?a ?p ?b}",422),("SELECT * WHERE {?a <urn:p> ?b OPTIONAL {?b <urn:q> ?c}}",422)]:
                 assert "error" in request("/query/",{"database":"demo","sparql":sparql},expected=code)
             request("/query/",{"database":"demo","sparql":q4,"wait_ms":1},expected=400)
@@ -121,8 +194,19 @@ def test(tmp):
         assert wait("/load_db/?load_id="+b["load_id"],{"failed","ready"})["status"]=="failed"
         assert query(q4,2)["version"]==version
         env["PSPARQL_QUERY_CAPACITY"]="1"
+        # A persisted v1 key for a request that omitted result_mode must
+        # continue to identify its original count-only job after upgrade.
+        old_hash = hashlib.sha256(json.dumps({"database":"demo","sparql":q4,"result_mode":"count"},
+                                             sort_keys=True,separators=(",",":")).encode()).hexdigest()
+        with sqlite3.connect(str(state/"catalog.sqlite")) as db:
+            db.execute("INSERT INTO jobs(id,kind,db,version,status,idem,fingerprint,details) VALUES(?,?,?,?,?,?,?,?)",
+                       ("q_legacy","query","demo",version,"succeeded","legacy-count",old_hash,
+                        json.dumps({"match_count":"2","plan":{"source":"family","mode":"yago-reciprocal","profile":"YAGO_Q4"}})))
         service("restart")
         assert wait("/load_db/?database=demo",{"ready"})["active_version"]==version
+        legacy = request("/query/",{"database":"demo","sparql":q4},"legacy-count")
+        assert legacy["query_id"] == "q_legacy" and "results" not in legacy
+        request("/query/",{"database":"demo","sparql":q4,"result_mode":"bindings"},"legacy-count",409)
         assert query(q3,4)["version"]==version
         # Retries reuse existing jobs even when the only execution slot is occupied.
         rank=rank_pid(marker)
@@ -135,7 +219,7 @@ def test(tmp):
                     while not db.execute("SELECT 1 FROM jobs WHERE idem='capacity-retry' AND status='running'").fetchone():
                         assert time.monotonic()<end
                         time.sleep(.05)
-                duplicate=pool.submit(request,"/query/",{"database":"demo","sparql":q3,"result_mode":"count"},"capacity-retry")
+                duplicate=pool.submit(request,"/query/",{"database":"demo","sparql":q3,"result_mode":"bindings"},"capacity-retry")
                 query(q4,2,key="shared-query")
                 request("/query/",{"database":"demo","sparql":q3},expected=429)
             finally:
@@ -159,6 +243,7 @@ def test(tmp):
         request("/query/",{"database":"demo","version":version,"sparql":q4},expected=409)
         assert query(q4,2,key="shared-query")["version"]==version
         assert query(q4,0)["version"]==b["version"]
+        assert request("/query/?query_id="+couples["query_id"]) == couples
         # Kill the controller while rank 0 is stopped inside a synchronous request.
         current = state/"snapshots"/"demo"/b["version"]
         rank = rank_pid(current)
@@ -200,7 +285,7 @@ def test(tmp):
         wait("/load_db/?database=demo",{"ready"})
         query(live_text,1)
         assert len(list(sqlite3.connect(str(state/"catalog.sqlite")).execute("SELECT * FROM databases")))==2
-        print("curl, concurrent numeric counts, hot graph reuse, idempotency, snapshot import, restart and recovery passed",
+        print("curl, SELECT bindings, aggregate counts, concurrent queries, hot graph reuse, idempotency, snapshot import, restart and recovery passed",
               flush=True)
     finally:
         service("stop",False)

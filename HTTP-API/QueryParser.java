@@ -11,7 +11,7 @@ import org.apache.jena.sparql.expr.*;
 import org.apache.jena.sparql.expr.aggregate.AggCount;
 import org.apache.jena.sparql.syntax.*;
 
-/** One JSON string per line, one JSON response per line. ARQ parses, PSParQL counts. */
+/** One JSON string per line. ARQ supplies the BGP and ordered SELECT projection. */
 public final class QueryParser {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final NodeFormatterNT NT = new NodeFormatterNT();
@@ -42,17 +42,19 @@ public final class QueryParser {
         return out.asString();
     }
 
-    private static List<List<String>> parse(String text) {
+    private static Map<String,Object> parse(String text) {
         Query q = QueryFactory.create(text, Syntax.syntaxSPARQL_11);
-        require(q.isSelectType() && !q.isDistinct() && !q.isReduced() && !q.hasDatasetDescription()
-                && !q.hasLimit() && !q.hasOffset() && !q.hasOrderBy() && !q.hasHaving()
-                && q.getGroupBy().isEmpty() && !q.hasValues(), "Expected a plain SELECT or COUNT(*)");
-        if (q.hasAggregators() || !q.getProject().getExprs().isEmpty()) {
+        require(q.isSelectType() && !q.isReduced() && !q.hasDatasetDescription()
+                && !q.hasOrderBy() && !q.hasHaving() && q.getGroupBy().isEmpty() && !q.hasValues(),
+                "Expected SELECT over one basic graph pattern");
+        boolean countStar = q.hasAggregators();
+        if (countStar) {
             require(q.getProjectVars().size() == 1 && q.getAggregators().size() == 1,
                     "Only COUNT(*) is supported");
             Expr e = q.getProject().getExpr(q.getProjectVars().get(0));
             require(e instanceof ExprAggregator && ((ExprAggregator)e).getAggregator().getClass() == AggCount.class,
                     "Only COUNT(*) is supported");
+            require(!q.isDistinct() && !q.hasLimit() && !q.hasOffset(), "Expected an unmodified COUNT(*)");
         }
         Set<Triple> triples = new LinkedHashSet<>();
         collect(q.getQueryPattern(), triples);
@@ -76,7 +78,25 @@ public final class QueryParser {
             require(!t.getSubject().isLiteral(), "Literal subject is unsupported");
             result.add(Arrays.asList(term(t.getSubject(), vars), term(t.getPredicate(), vars), term(t.getObject(), vars)));
         }
-        return result;
+        Map<String,String> columns = new LinkedHashMap<>();
+        for (String name : q.getResultVars()) {
+            Var output = Var.alloc(name);
+            Expr expr = q.getProject().getExpr(output);
+            if (!countStar) {
+                require(expr == null || expr.isVariable(), "SELECT supports variables and variable aliases");
+                Var input = expr == null ? output : expr.asVar();
+                String role = vars.get(input);
+                columns.put(name, role != null ? role : columns.get(input.getVarName()));
+            } else columns.put(name, null);
+        }
+        Map<String,Object> parsed = new LinkedHashMap<>();
+        parsed.put("patterns", result);
+        parsed.put("columns", columns);
+        parsed.put("count_star", countStar);
+        parsed.put("distinct", q.isDistinct());
+        parsed.put("offset", q.hasOffset() ? q.getOffset() : 0L);
+        parsed.put("limit", q.hasLimit() ? Long.valueOf(q.getLimit()) : null);
+        return parsed;
     }
 
     public static void main(String[] args) throws IOException {
@@ -85,7 +105,7 @@ public final class QueryParser {
         for (String line; (line = input.readLine()) != null;) {
             Map<String,Object> reply = new HashMap<>();
             try {
-                reply.put("patterns", parse(JSON.readValue(line, String.class)));
+                reply = parse(JSON.readValue(line, String.class));
             } catch (QueryException e) {
                 reply.put("code", "INVALID_SPARQL");
                 reply.put("message", e.getMessage());

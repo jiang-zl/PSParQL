@@ -2,12 +2,14 @@
 """Small threaded HTTP front end for PSParQL. One serial MPI session per ready database."""
 import hashlib
 import fcntl
+from contextlib import closing
 import json
 import logging
 import os
 from pathlib import Path
 import re
 import signal
+import shutil
 import sqlite3
 import sys
 import threading
@@ -17,6 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from engine import Engine, Parser, load_profiles, signature as pattern_signature
+from results import ResultArray, RowDecoder
 from storage import APIError, Storage, digest
 
 
@@ -72,9 +75,15 @@ class Service:
                 version TEXT NOT NULL, status TEXT NOT NULL, idem TEXT, fingerprint TEXT NOT NULL,
                 details TEXT NOT NULL DEFAULT '{}', UNIQUE(kind,db,idem));
         """)
+        self.results_dir = state / "results"
+        self.results_dir.mkdir(exist_ok=True)
         with self.catalog:
             self.catalog.execute("UPDATE jobs SET status='failed',details=? WHERE status NOT IN ('ready','succeeded','failed')",
                 (json.dumps({"error":{"code":"ENGINE_RESTARTED","message":"Service restarted during this job"}}),))
+        # Commit the terminal state before cleanup, including after a crash
+        # between publishing the array and committing the successful result.
+        for (job_id,) in self.catalog.execute("SELECT id FROM jobs WHERE kind='query' AND status='failed'"):
+            ResultArray(self.results_dir, job_id).discard()
         published = self.catalog.execute("SELECT count(*) FROM databases WHERE active IS NOT NULL").fetchone()[0]
         if published > self.max_databases:
             self.parser.close()
@@ -96,14 +105,14 @@ class Service:
         result.update(json.loads(row["details"]))
         return result
 
-    def replay(self, kind, name, key, signature):
+    def replay(self, kind, name, key, signature, legacy=None):
         if key is None:
             return None
         if not key.strip() or len(key) > 256:
             raise APIError(400, "BAD_REQUEST", "Invalid Idempotency-Key")
         row = self.catalog.execute("SELECT id,fingerprint FROM jobs WHERE kind=? AND db=? AND idem=?",
                                    (kind, name, key)).fetchone()
-        if row and row["fingerprint"] != signature:
+        if row and row["fingerprint"] not in (signature, legacy):
             raise APIError(409, "IDEMPOTENCY_CONFLICT", "Key already used with different request parameters")
         return row[0] if row else None
 
@@ -273,24 +282,71 @@ class Service:
                 raise APIError(503, "ENGINE_UNAVAILABLE", "Service stopping")
             self.cv.wait()
 
+    def run_select(self, name, version, job_id, engine, parsed, mode, term_format):
+        columns = parsed["columns"]
+        names = list(columns)
+        triples, roles = self.storage.encode_query(name, version, parsed["patterns"], columns.values())
+        encoded = time.monotonic()
+        key = self.profiles.get(pattern_signature(parsed["patterns"]), "-")
+        aggregate = parsed["count_star"]
+        selection = (roles, parsed["distinct"], parsed["offset"], parsed["limit"])
+        modified = parsed["distinct"] or parsed["offset"] or parsed["limit"] is not None
+        details = {"result_mode": mode}
+        count = None
+        if triples is None:
+            count, plan = "0", {"source": "dictionary", "mode": "empty"}
+        elif aggregate or (mode == "count" and not modified):
+            count, plan = engine.execute(triples, key)
+        elif mode == "count":
+            count, plan = engine.execute(triples, key, selection)
+
+        if mode == "bindings":
+            with ResultArray(self.results_dir, job_id) as output:
+                if aggregate:
+                    value = count if term_format == "value" else f'"{count}"^^<http://www.w3.org/2001/XMLSchema#integer>'
+                    output.append({names[0]: value})
+                elif count is None:
+                    dictionary = self.storage.location(name, version)[0] / "terms.sqlite"
+                    with closing(RowDecoder(dictionary, self.storage.converter, term_format)) as decoder:
+                        def write_rows(rows):
+                            for row in decoder.decode(names, rows):
+                                output.append(row)
+                        count, plan = engine.execute(triples, key, selection, write_rows)
+                if not aggregate and output.count != int(count):
+                    raise APIError(500, "RESULT_INCOMPLETE", "Binding count differs from the result frame")
+            details.update(variables=names, term_format=term_format, _result_bytes=output.size)
+        details.update(match_count=count, plan=plan)
+        return details, encoded
+
     def query(self, body, key):
-        fields(body, ("database", "sparql"), ("version", "result_mode"))
+        fields(body, ("database", "sparql"), ("version", "result_mode", "term_format"))
         name = identifier(body["database"])
         if "version" in body:
             identifier(body["version"])
         text = body["sparql"]
-        if not isinstance(text, str) or not text.strip() or body.get("result_mode", "count") != "count":
-            raise APIError(400, "BAD_REQUEST", "Expected SPARQL text and count mode")
-        signature = fingerprint(dict(body, result_mode="count"))
+        mode = body.get("result_mode", "bindings")
+        term_format = body.get("term_format", "value")
+        if not isinstance(text, str) or not text.strip() or mode not in ("bindings", "count"):
+            raise APIError(400, "BAD_REQUEST", "Expected SPARQL text and bindings or count mode")
+        if term_format not in ("value", "ntriples") or (mode == "count" and "term_format" in body):
+            raise APIError(400, "BAD_REQUEST", "term_format accepts value or ntriples in bindings mode")
+        intent = dict(body, result_mode=mode)
+        if mode == "bindings":
+            intent["term_format"] = term_format
+        signature = "select-v2:" + fingerprint(intent)
+        # Keys issued by the count-only release still replay their original
+        # operation. New keys distinguish omitted (bindings) from explicit count.
+        legacy = (fingerprint(dict(body, result_mode="count"))
+                  if "term_format" not in body and ("result_mode" not in body or mode == "count") else None)
         admitted_slot = False
         try:
             with self.cv:
-                prior = self.replay("query", name, key, signature)
+                prior = self.replay("query", name, key, signature, legacy)
                 if prior:
                     return self.wait_result(prior)
-            patterns = self.parser.parse(text)
+            parsed = self.parser.parse(text)
             with self.cv:
-                prior = self.replay("query", name, key, signature)
+                prior = self.replay("query", name, key, signature, legacy)
                 if prior:
                     return self.wait_result(prior)
                 db = self.database(name)
@@ -316,18 +372,14 @@ class Service:
                 with engine.serial:
                     self.update(job_id, "running")
                     admitted = time.monotonic()
-                    triples = self.storage.encode_query(name, version, patterns)
-                    encoded = time.monotonic()
-                    if triples is None:
-                        count, plan = "0", {"source": "dictionary", "mode": "empty"}
-                    else:
-                        count, plan = engine.count(triples, self.profiles.get(pattern_signature(patterns), "-"))
+                    details, encoded = self.run_select(name, version, job_id, engine, parsed, mode, term_format)
                     end = time.monotonic()
-                    self.update(job_id, "succeeded", {"match_count": count, "plan": plan,
-                        "timing_ms": {"queue": round(1000*(admitted-start),3), "encode": round(1000*(encoded-admitted),3),
-                                      "execute": round(1000*(end-encoded),3)}})
+                    details["timing_ms"] = {"queue": round(1000*(admitted-start),3), "encode": round(1000*(encoded-admitted),3),
+                                            "execute": round(1000*(end-encoded),3)}
+                    self.update(job_id, "succeeded", details)
             except Exception as exc:
                 logging.exception("Query %s failed", job_id)
+                ResultArray(self.results_dir, job_id).discard()
                 error = exc if isinstance(exc, APIError) else APIError(500, "QUERY_FAILED", str(exc))
                 self.update(job_id, "failed", {"error": error.payload()})
             finally:
@@ -355,14 +407,38 @@ class Handler(BaseHTTPRequestHandler):
     timeout = 30  # Socket reads/writes only. Query execution has no HTTP wait deadline.
 
     def reply(self, status, data, location=None):
+        size = data.pop("_result_bytes", None)
         payload = json.dumps(data, ensure_ascii=True, allow_nan=False).encode()
+        if size is None:
+            self.headers_for(status, len(payload), location)
+            self.wfile.write(payload)
+            return
+        path = self.server.service.results_dir / (data["query_id"] + ".json")
+        try:
+            rows = path.open("rb")
+        except OSError as exc:
+            raise APIError(500, "RESULT_UNAVAILABLE", "Cannot open the saved SELECT result") from exc
+        with rows:
+            if os.fstat(rows.fileno()).st_size != size:
+                raise APIError(500, "RESULT_UNAVAILABLE", "Saved SELECT result has changed")
+            prefix = payload[:-1] + b',"results":'
+            self.headers_for(status, len(prefix) + size + 1, location)
+            try:
+                self.wfile.write(prefix)
+                shutil.copyfileobj(rows, self.wfile, length=128*1024)
+                self.wfile.write(b"}")
+            except OSError:
+                # Headers have been sent. Content-Length lets clients detect a
+                # short transfer; the completed job remains available for GET.
+                self.close_connection = True
+
+    def headers_for(self, status, length, location):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Content-Length", str(length))
         if location:
             self.send_header("Location", location)
         self.end_headers()
-        self.wfile.write(payload)
 
     def dispatch(self):
         path = urlsplit(self.path)

@@ -4,6 +4,7 @@
 #include "comm-struct.h"
 #include "subg-dev.h"
 #include "util/leapfrog.h"
+#include "BindingSink.h"
 
 // 输出列表结果
 void print_vec(vector<VertexID> vec)
@@ -1429,9 +1430,12 @@ size_t graph_matching_comm(const vector<QueryPlanVertex> &query_graph, GMatchSub
   return 0;
 }
 
-// 单个子图匹配结果
+// The count specialization retains the leaf shortcut. A SELECT request walks
+// that same last edge and passes the complete mapping to its task's batch.
+template<bool project = false>
 size_t graph_matching3(const vector<QueryPlanVertex> &plan, GMatchSubgraph &graph,
-                       vector<VertexID> &binding, size_t &count, const vector<query_judge> &state)
+                       vector<VertexID> &binding, size_t &count, const vector<query_judge> &state,
+                       binding_rows::Sink::Batch *rows = nullptr)
 {
   const size_t depth = binding.size();
   const auto &self_edges = plan[depth - 1].self_edges;
@@ -1456,6 +1460,10 @@ size_t graph_matching3(const vector<QueryPlanVertex> &plan, GMatchSubgraph &grap
     row << '\n';
     fputs(row.str().c_str(), stdout);
 #endif
+    if (project) {
+      rows->add(binding);
+      return 1;
+    }
     edge_run::add_count(count, 1);
     return 0;
   }
@@ -1463,7 +1471,7 @@ size_t graph_matching3(const vector<QueryPlanVertex> &plan, GMatchSubgraph &grap
   vector<VertexID> candidates;
   ComputeLC_join2(plan, graph, depth, binding, state, candidates);
 #ifndef PSPARQL_TRACE_BINDINGS
-  if (depth + 1 == plan.size() && plan[depth].self_edges.empty())
+  if (!project && depth + 1 == plan.size() && plan[depth].self_edges.empty())
   {
     edge_run::add_count(count, candidates.size());
     return 0;
@@ -1471,9 +1479,13 @@ size_t graph_matching3(const vector<QueryPlanVertex> &plan, GMatchSubgraph &grap
 #endif
   for (VertexID id : candidates)
   {
+    if (project && rows->stopped()) break;
     binding.push_back(id);
-    graph_matching3(plan, graph, binding, count, state);
+    const bool witness = graph_matching3<project>(plan, graph, binding, count, state, rows);
     binding.pop_back();
+    // All remaining roles are hidden. Any one complete extension witnesses
+    // this DISTINCT projection. Other extensions produce the same row.
+    if (project && witness && rows->only_needs_witness(depth)) return 1;
   }
   return 0;
 }
@@ -1481,17 +1493,16 @@ size_t graph_matching3(const vector<QueryPlanVertex> &plan, GMatchSubgraph &grap
 size_t graph_matching_root(const vector<QueryPlanVertex> &query_graph, GMatchSubgraph &task_graph,
                            vector<VertexID> &GMatchQ, size_t &count, const vector<query_judge> &query_state)
 {
-  // cout <<"进入graph_matching_root"<<endl;
-  vector<GMatchVertex> &root = task_graph.roots;
-  for (int i = 0; i < root.size(); i++)
+  binding_rows::Sink::Batch rows(binding_rows::current);
+  for (const auto &root : task_graph.roots)
   {
-    // cout <<"111"<<endl;
-    GMatchVertex &v = root[i];
-    // cout <<"根节点root: " << v.id <<endl;
-    GMatchQ.push_back(v.id);
-    graph_matching3(query_graph, task_graph, GMatchQ, count, query_state);
+    if (binding_rows::current && rows.stopped()) break;
+    GMatchQ.push_back(root.id);
+    if (binding_rows::current)
+      graph_matching3<true>(query_graph, task_graph, GMatchQ, count, query_state, &rows);
+    else
+      graph_matching3(query_graph, task_graph, GMatchQ, count, query_state);
     GMatchQ.pop_back();
-    // cout <<"222"<<endl;
   }
   return 0;
 }

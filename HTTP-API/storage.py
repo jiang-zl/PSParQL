@@ -363,7 +363,7 @@ class Storage:
             unique_edges.close()
             db.close()
 
-    def encode_query(self, database, version, patterns):
+    def encode_query(self, database, version, patterns, projection):
         raw = "".join(" ".join(row) + " .\n" for row in patterns)
         result = subprocess.run([self.converter, "--terms", "query"], input=raw, capture_output=True,
                                 encoding="utf-8", timeout=30)
@@ -380,9 +380,9 @@ class Storage:
                     else:
                         row = db.execute("SELECT id FROM terms WHERE ns=? AND term=? COLLATE BINARY", (int(pos == 1), token)).fetchone()
                         if not row:
-                            return None
+                            return None, []
                         values.append(row[0])
                 triples.append(tuple(values))
-            return triples
+            return triples, [variables.get(role, 0) for role in projection]
         finally:
             db.close()

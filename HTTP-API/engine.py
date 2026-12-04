@@ -35,7 +35,10 @@ class Parser:
                 raise APIError(503, "PARSER_UNAVAILABLE", "SPARQL parser stopped") from exc
             if "code" in reply:
                 raise APIError(400 if reply["code"] == "INVALID_SPARQL" else 422, reply["code"], reply["message"])
-            return reply["patterns"]
+            if not {"patterns", "columns", "count_star", "distinct", "offset", "limit"} <= reply.keys():
+                self._close()
+                raise APIError(503, "PARSER_UNAVAILABLE", "Rebuild QueryParser for SELECT projections")
+            return reply
 
     def _close(self):
         if self.process:
@@ -68,7 +71,8 @@ def load_profiles(parser):
     registry = {}
     yago = Path(__file__).resolve().parents[1] / "benchmarks/queries/yago2"
     for number, name in [(i, f"{i}.rq") for i in range(1,5)] + [(4, "variants/q4-reciprocal.rq")]:
-        registry[signature(parser.parse((yago/name).read_text(encoding="utf-8")))] = f"YAGO_Q{number}"
+        parsed = parser.parse((yago/name).read_text(encoding="utf-8"))
+        registry[signature(parsed["patterns"])] = f"YAGO_Q{number}"
     # RDF names for this repository's seven LUBM registrations (including its short Q3).
     lubm = [
         "?d type Department; ?u type University; ?x type GraduateStudent; ?d subOrganizationOf ?u; ?x memberOf ?d; ?x undergraduateDegreeFrom ?u",
@@ -141,28 +145,63 @@ class Engine:
                 self.close(force=True)
                 raise APIError(503, "ENGINE_UNAVAILABLE", f"MPI load failed ({exc}). See {self.log}") from exc
 
-    def count(self, triples, key):
-        # The caller holds serial for the lifetime of this request.
+    def execute(self, triples, key, selection=None, consume=None):
+        """Read one complete native response while the caller holds serial."""
         if not self.alive():
             raise APIError(503, "ENGINE_UNAVAILABLE", "MPI session is unavailable")
-        wire = f"QUERY {key} {len(triples)}\n" + "".join(f"{s} {p} {o}\n" for s, p, o in triples)
+        if selection is None:
+            wire = f"QUERY {key} {len(triples)}\n"
+        else:
+            columns, distinct, offset, limit = selection
+            wire = (f"SELECT {key} {len(triples)} {len(columns)} {int(distinct)} {offset} "
+                    f"{'*' if limit is None else limit} {int(consume is not None)}\n")
+        wire += "".join(f"{s} {p} {o}\n" for s, p, o in triples)
+        if selection is not None:
+            wire += "".join(f"{role}\n" for role in columns)
+        sink_error = None
         try:
             self.sock.sendall(wire.encode("ascii"))
             line = self.reader.readline(1024).decode("ascii").strip()
             if line.startswith("ERROR "):
                 code = line.split()[1]
-                raise APIError(422 if code == "UNSUPPORTED_QUERY" else 500, code, "Engine could not count this query")
-            match = re.fullmatch(r"RESULT (\d+) (family|calibrated|general) ([\w-]+)(?: ([\w-]+))?", line)
+                raise APIError(422 if code == "UNSUPPORTED_QUERY" else 500, code, "Query execution failed")
+            expected = "ROWS" if consume is not None else "RESULT"
+            match = re.fullmatch(expected + r" ([0-9]+) (family|calibrated|general) ([\w-]+)(?: ([\w-]+))?", line)
             if not match:
                 raise OSError("incomplete MPI reply")
             n, source, mode, profile = match.groups()
             plan = {"source": source, "mode": mode}
             if source != "general" and profile and profile != "-":
                 plan["profile"] = profile
-            return n, plan
+            if consume is not None:
+                width = len(columns)
+                batch_size = max(1, min(1024, 8192 // max(1, width)))
+                remaining = int(n)
+                while remaining:
+                    rows = []
+                    for _ in range(min(remaining, batch_size)):
+                        raw = self.reader.readline(12 * width + 2)
+                        if not raw.endswith(b"\n"):
+                            raise OSError("incomplete native binding")
+                        row = tuple(map(int, raw.split()))
+                        if len(row) != width or any(i < -1 or i > 2147483647 for i in row):
+                            raise OSError("invalid native binding")
+                        rows.append(row)
+                    remaining -= len(rows)
+                    if sink_error is None:
+                        try:
+                            consume(rows)
+                        except Exception as exc:
+                            # Drain the frame before another query uses the same socket.
+                            sink_error = exc
+                if self.reader.readline(64) != b"END\n":
+                    raise OSError("missing native result trailer")
         except (OSError, UnicodeError, ValueError) as exc:
             self.close(force=True)
             raise APIError(503, "ENGINE_UNAVAILABLE", f"MPI connection lost. See {self.log}") from exc
+        if sink_error is not None:
+            raise sink_error
+        return n, plan
 
     def close(self, force=False):
         self.cancel.set()

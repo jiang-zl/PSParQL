@@ -1,8 +1,8 @@
 openapi: 3.1.1
 info:
   title: PSParQL HTTP API
-  version: 1.0.0
-  description: 加载不可变数据库版本，同步查询常驻 MPI 会话并返回精确匹配行数。
+  version: 2.0.0
+  description: 加载不可变数据库版本，同步执行 SELECT 并返回投影行，也可显式只取计数。
 
 paths:
   /load_db/:
@@ -82,9 +82,9 @@ paths:
           application/json:
             schema: { $ref: '#/components/schemas/QueryRequest' }
             example:
-              database: yago2
+              database: demo
               version: v0001
-              result_mode: count
+              result_mode: bindings
               sparql: >-
                 PREFIX y: <http://yago-knowledge.org/resource/>
                 SELECT ?n1 ?n2 WHERE {
@@ -101,7 +101,17 @@ paths:
                 allOf:
                   - { $ref: '#/components/schemas/QueryJob' }
                   - properties: { status: { const: succeeded } }
-              example: { query_id: q_01, database: yago2, version: v0001, status: succeeded, match_count: '226', plan: { source: family, profile: YAGO_Q4, mode: yago-reciprocal } }
+              example:
+                query_id: q_01
+                database: demo
+                version: v0001
+                status: succeeded
+                result_mode: bindings
+                term_format: value
+                variables: [n1, n2]
+                match_count: '2'
+                results: [{n1: Alice, n2: Bob}, {n1: Bob, n2: Alice}]
+                plan: { source: family, profile: YAGO_Q4, mode: root }
         '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
@@ -130,12 +140,13 @@ paths:
         - { name: query_id, in: query, required: true, schema: { $ref: '#/components/schemas/Identifier' } }
       responses:
         '200':
-          description: 返回查询作业，成功时包含精确计数，失败时包含错误原因
+          description: 返回查询作业，成功时按提交时的模式返回已有结果，失败时包含错误原因
           content:
             application/json:
               schema: { $ref: '#/components/schemas/QueryJob' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/ExecutionError' }
 
 components:
   parameters:
@@ -202,8 +213,16 @@ components:
       properties:
         database: { $ref: '#/components/schemas/Identifier' }
         version: { $ref: '#/components/schemas/Identifier', description: 省略时固定接单时的活动版本 }
-        sparql: { type: string, minLength: 1, description: 非空连通基本图模式的 SELECT 或 COUNT(*)，最多 128 个不同三元组模式 }
-        result_mode: { type: string, const: count, default: count }
+        sparql: { type: string, minLength: 1, description: 固定谓词的非空连通 SELECT（至多 128 种三元组模式），普通投影支持 DISTINCT、变量别名、LIMIT 和 OFFSET }
+        result_mode: { type: string, enum: [bindings, count], default: bindings, description: bindings 返回结果行，count 仅返回计数 }
+        term_format: { $ref: '#/components/schemas/TermFormat' }
+      if: { required: [result_mode], properties: { result_mode: { const: count } } }
+      then: { not: { required: [term_format] } }
+    TermFormat:
+      type: string
+      enum: [value, ntriples]
+      default: value
+      description: value 返回词法字符串，ntriples 保留 IRI、字面量语言及类型标记。未绑定字段为 null。
     Error:
       type: object
       additionalProperties: false
@@ -259,7 +278,16 @@ components:
         database: { $ref: '#/components/schemas/Identifier' }
         version: { $ref: '#/components/schemas/Identifier' }
         status: { type: string, enum: [queued, running, succeeded, failed] }
-        match_count: { type: string, pattern: '^(0|[1-9][0-9]*)$' }
+        match_count: { type: string, pattern: '^(0|[1-9][0-9]*)$', description: 普通 SELECT 返回投影和切片后的行数，COUNT(*) 返回聚合值 }
+        result_mode: { type: string, enum: [bindings, count] }
+        term_format: { $ref: '#/components/schemas/TermFormat' }
+        variables: { type: array, uniqueItems: true, items: { type: string }, description: SELECT 输出列名，保留列顺序 }
+        results:
+          type: array
+          description: 每个对象是一行，键为 variables 中的字段名。普通 SELECT 未命中返回空数组。
+          items:
+            type: object
+            additionalProperties: { type: [string, 'null'] }
         plan: { $ref: '#/components/schemas/Plan' }
         error: { $ref: '#/components/schemas/Error' }
         timing_ms:
@@ -273,7 +301,10 @@ components:
         - if: { properties: { status: { const: succeeded } } }
           then: { required: [match_count, plan] }
           else:
-            not: { anyOf: [{ required: [match_count] }, { required: [plan] }] }
+            not: { anyOf: [{ required: [match_count] }, { required: [plan] }, { required: [result_mode] }] }
+        - if: { required: [result_mode], properties: { result_mode: { const: bindings } } }
+          then: { required: [variables, term_format, results] }
+          else: { not: { anyOf: [{ required: [variables] }, { required: [term_format] }, { required: [results] }] } }
         - if: { properties: { status: { const: failed } } }
           then: { required: [error] }
           else: { not: { required: [error] } }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "GMatchWorker.h"
+#include "ResidentRows.h"
 #include <cerrno>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -37,30 +38,66 @@ public:
   }
   bool reply(const std::string &message) {
     const std::string bytes = message + "\n";
-    for (size_t sent = 0; sent < bytes.size();) {
-      ssize_t n = send(fileno(input), bytes.data() + sent, bytes.size() - sent, MSG_NOSIGNAL);
+    return write(bytes.data(), bytes.size());
+  }
+  bool write(const char *bytes, size_t length) {
+    for (size_t sent = 0; sent < length;) {
+      ssize_t n = send(fileno(input), bytes + sent, length - sent, MSG_NOSIGNAL);
       if (n < 0 && errno == EINTR) continue;
       if (n <= 0) return false;
       sent += static_cast<size_t>(n);
     }
     return true;
   }
-  int request(std::string &key, std::vector<Triple> &triples) {
+  static bool unsigned_value(const std::string &s, binding_rows::Size &value) {
+    if (s.empty() || s.find_first_not_of("0123456789") != std::string::npos) return false;
+    errno = 0;
+    value = std::strtoull(s.c_str(), nullptr, 10);
+    return errno != ERANGE;
+  }
+  int request(std::string &key, std::vector<Triple> &triples, int &columns,
+              binding_rows::Selection &select) {
     std::string s, op, extra;
     if (!line(s) || s == "QUIT") return 0;
     std::istringstream header(s);
     int count;
-    if (!(header >> op >> key >> count) || op != "QUERY" || key.size() > 15 ||
-        count < 1 || count > max_patterns || (header >> extra)) {
+    columns = -1;
+    if (!(header >> op >> key >> count) || (op != "QUERY" && op != "SELECT") ||
+        count < 1 || count > max_patterns || (op == "SELECT" && (!(header >> columns) || columns < 0))) {
       reply("ERROR INVALID_REQUEST");
       return 0; // Without a valid length we cannot find the next frame.
     }
-    bool valid = true;
+    bool valid = key.size() <= 15;
+    if (op == "SELECT") {
+      std::string distinct, offset, limit, emit;
+      if (!(header >> distinct >> offset >> limit >> emit) ||
+          (distinct != "0" && distinct != "1") || (emit != "0" && emit != "1") ||
+          !unsigned_value(offset, select.offset) || (limit != "*" && !unsigned_value(limit, select.limit)))
+        valid = false;
+      select.emit = emit == "1";
+      select.distinct = distinct == "1";
+      select.limited = limit != "*";
+    }
+    if (header >> extra) valid = false;
     triples.resize(count);
     for (auto &t : triples) {
       if (!line(s)) return 0;
       std::istringstream fields(s);
       if (!(fields >> t[0] >> t[1] >> t[2]) || (fields >> extra)) valid = false;
+    }
+    std::set<int> roles;
+    if (columns > 0) {
+      for (const auto &t : triples) {
+        if (t[0] < 0) roles.insert(t[0]);
+        if (t[2] < 0) roles.insert(t[2]);
+      }
+    }
+    for (int i = 0; i < columns; ++i) {
+      if (!line(s)) return 0;
+      std::istringstream fields(s);
+      int role;
+      if (!(fields >> role) || (fields >> extra) || (role && !roles.count(role))) valid = false;
+      else select.columns.push_back(role);
     }
     return valid ? count : -1;
   }
@@ -87,11 +124,16 @@ public:
   }
 };
 
-inline std::string count(GMatchWorker::GraphPartition &data, const query_domain::PredicateIndex &index,
-                         int threads, const std::string &scratch, const std::string &key,
-                         const std::vector<Triple> &triples) {
+struct Result {
+  std::string error, plan;
+  size_t count;
+};
+inline Result execute(GMatchWorker::GraphPartition &data, const query_domain::PredicateIndex &index,
+                      int threads, const std::string &scratch, const std::string &key,
+                      const std::vector<Triple> &triples, bool empty_slice) {
   edge_run::programs.clear();
-  edge_run::auto_root = edge_run::selected_empty = false;
+  edge_run::auto_root = false;
+  edge_run::selected_empty = empty_slice;
   if (edge_run::stats) {
     for (auto &value : edge_run::local) value = 0;
     for (auto &value : edge_run::totals) value = 0;
@@ -101,19 +143,19 @@ inline std::string count(GMatchWorker::GraphPartition &data, const query_domain:
   GMatchAgg agg;
   GMatchWorker worker(threads, data, scratch);
   worker.setAggregator(&agg);
-  if (!worker.prepare_resident_query(triples, key, index)) return "ERROR UNSUPPORTED_QUERY";
+  if (!worker.prepare_resident_query(triples, key, index)) return {"ERROR UNSUPPORTED_QUERY", "", 0};
   bool valid_count = worker.execute_queries();
   edge_run::finish_footprints();
   edge_run::report(_my_rank);
-  if (!valid_count) return "ERROR COUNT_OVERFLOW";
+  if (!valid_count) return {"ERROR COUNT_OVERFLOW", "", 0};
   const auto &counts = *static_cast<const GMatchWorker::FinalT *>(global_agg);
   const auto it = counts.find(worker.plan_list_table.begin()->first);
   const int hit = worker.selected_profile();
   const char *mode = edge_run::selected_empty ? "empty" :
                      edge_run::mode == edge_run::Auto ? "reuse" : edge_run::mode_names[edge_run::mode];
-  return "RESULT " + std::to_string(it == counts.end() ? 0 : it->second) +
-         " " + (hit == 1 ? "calibrated" : hit == 2 ? "family" : "general") +
-         " " + mode + " " + (hit ? query_profiles::key : "-");
+  std::string plan = hit == 1 ? " calibrated" : hit == 2 ? " family" : " general";
+  return {"", plan + " " + mode + " " + (hit ? query_profiles::key : "-"),
+          it == counts.end() ? 0 : it->second};
 }
 
 inline int serve(const char *exe, const char *data_path, int threads, const char *socket_path) {
@@ -158,15 +200,21 @@ inline int serve(const char *exe, const char *data_path, int threads, const char
   worker_barrier();
   bool running = _my_rank != MASTER_RANK || control.reply("READY");
   for (;;) {
-    int n = 0;
+    // Pattern count, projection width (-1 for QUERY), DISTINCT, LIMIT, emit.
+    std::array<int, 5> header{{0, -1, 0, 0, 0}};
+    int &n = header[0], &columns = header[1];
     char key_buffer[16]{};
     std::vector<Triple> triples;
+    binding_rows::Selection select;
     if (_my_rank == MASTER_RANK && running) {
       std::string key;
-      n = control.request(key, triples);
+      n = control.request(key, triples, columns, select);
       if (n > 0) std::strcpy(key_buffer, key.c_str());
+      header[2] = select.distinct;
+      header[3] = select.limited;
+      header[4] = select.emit;
     }
-    MPI_Bcast(&n, 1, MPI_INT, MASTER_RANK, MPI_COMM_WORLD);
+    MPI_Bcast(header.data(), header.size(), MPI_INT, MASTER_RANK, MPI_COMM_WORLD);
     if (n == 0) break;
     if (n < 0) {
       if (_my_rank == MASTER_RANK) running = control.reply("ERROR INVALID_REQUEST");
@@ -176,8 +224,26 @@ inline int serve(const char *exe, const char *data_path, int threads, const char
     triples.resize(n);
     static_assert(sizeof(Triple) == 3 * sizeof(int), "MPI triple layout");
     MPI_Bcast(triples.data(), 3 * n, MPI_INT, MASTER_RANK, MPI_COMM_WORLD);
-    auto result = count(data, index, threads, scratch.path(), key_buffer, triples);
-    if (_my_rank == MASTER_RANK) running = control.reply(result);
+    std::unique_ptr<binding_rows::Sink> sink;
+    if (columns >= 0) {
+      std::array<binding_rows::Size, 2> slice{{select.offset, select.limit}};
+      MPI_Bcast(slice.data(), slice.size(), MPI_UNSIGNED_LONG_LONG, MASTER_RANK, MPI_COMM_WORLD);
+      select.offset = slice[0];
+      select.limit = slice[1];
+      select.distinct = header[2];
+      select.limited = header[3];
+      select.emit = header[4];
+      select.columns.resize(columns);
+      MPI_Bcast(select.columns.data(), columns, MPI_INT, MASTER_RANK, MPI_COMM_WORLD);
+      sink.reset(new binding_rows::Sink(select));
+    }
+    auto result = execute(data, index, threads, scratch.path(), key_buffer, triples,
+                          sink && select.limited && select.limit == 0);
+    if (sink && result.error.empty())
+      running = binding_rows::publish(control, *sink, select, result.plan);
+    else if (_my_rank == MASTER_RANK)
+      running = control.reply(result.error.empty() ? "RESULT " + std::to_string(result.count) + result.plan
+                                                  : result.error);
   }
   return 0;
 }
