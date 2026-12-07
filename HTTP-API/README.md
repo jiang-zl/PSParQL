@@ -78,16 +78,16 @@ JSON
 
 ```json
 {
-  "variables": ["n1", "n2"],
+  "variables": ["?n1", "?n2"],
   "results": [
-    {"n1": "Alice", "n2": "Bob"},
-    {"n1": "Bob", "n2": "Alice"}
+    {"?n1": "Alice", "?n2": "Bob"},
+    {"?n1": "Bob", "?n2": "Alice"}
   ],
   "match_count": "2"
 }
 ```
 
-成功响应还包含 `query_id`、数据库版本、实际执行计划和耗时。两个 POST 均支持 `Idempotency-Key`。同一作业的重试和 `GET /query/?query_id=<query_id>` 可以读取已保存的完整结果，包括重启或切换数据库版本之后。升级前的幂等请求仍可凭原键取回当时的计数。要用旧客户端继续只取数字，可在请求中显式写 `"result_mode":"count"`。[完整接口契约](openapi.yaml)
+成功响应还包含 `query_id`、数据库版本、实际执行计划和耗时。两个 POST 均支持 `Idempotency-Key`。同一作业的重试和 `GET /query/?query_id=<query_id>` 可以读取已保存的完整结果，包括重启或切换数据库版本之后。旧版保存的结果列表在读取时也会带上 `?` 字段名，早期只保存计数的作业可凭原键取回计数。要继续只取数字，在请求中写 `"result_mode":"count"`。[完整接口契约](openapi.yaml)
 
 ## 接口支持的输入
 
@@ -100,16 +100,16 @@ JSON
 
 查询支持默认图上非空、连通、固定谓词的基本图模式，最多 128 个不同三元组条件。ARQ 校验完整查询，超出范围的构造（如变量谓词、FILTER、OPTIONAL、UNION、ORDER BY、属性路径或命名图）返回 `422 UNSUPPORTED_QUERY`。语法错误为 `400`，未知库或作业为 `404`，未就绪或版本冲突为 `409`，切换或恢复期间为 `503`。同时执行和排队的查询上限由 `PSPARQL_QUERY_CAPACITY` 设置，默认 32，满时返回 `429`。
 
-- **字段。** 支持 `SELECT ?a ?b`、`SELECT *` 和简单变量别名 `SELECT (?name AS ?姓名)`。`variables` 保留投影顺序，`results` 的每个对象仅包含这些列，键名去掉 `?`。未绑定的投影字段为 JSON `null`。普通 SELECT 没有匹配时返回 `[]`。
+- **字段。** 支持 `SELECT ?a ?b`、`SELECT *` 和简单变量别名 `SELECT (?name AS ?姓名)`。`variables` 和每行的键名都保留 `?` 前缀和投影顺序，例如 `"?姓名"`。未绑定的投影字段为 JSON `null`。普通 SELECT 没有匹配时返回 `[]`。
 - **值。** 默认 `term_format="value"` 返回字符串。IRI 返回完整地址，字面量返回词法值（例如整数词项 `"01"` 返回字符串 `01`），空白节点返回快照内的 `_:` 标识。需要保留 IRI 与字面量的区别、语言或数据类型时，传 `"term_format":"ntriples"`，例如可分别得到 `"Same"@en` 与 `"Same"@fr`。
-- **重复与范围。** 普通 SELECT 保留重复行。`DISTINCT` 在所有 rank 的投影 RDF 词项上去重，然后应用 `OFFSET` 和 `LIMIT`。普通 SELECT 的 `match_count` 等于这些步骤后的行数。省略 LIMIT 会返回完整列表。行的先后顺序由此次执行决定。[SPARQL 投影与 DISTINCT](https://www.w3.org/TR/sparql11-query/#modResultDistinct)
-- **聚合与计数。** 单个无分组、无修饰的 `SELECT (COUNT(*) AS ?total)` 走计数算子，返回例如 `[{"total":"226"}]`，零匹配时返回 `[{"total":"0"}]`。该查询的 `match_count` 是聚合值。显式 `result_mode="count"` 省去列表和反查。较大的计数也用十进制字符串精确传输。
+- **行数。** 每个包含 `results` 的成功响应都满足 `len(results) == int(match_count)`。普通 SELECT 保留重复行。`DISTINCT` 在所有 rank 的投影 RDF 词项上去重，然后应用 `OFFSET` 和 `LIMIT`。省略 LIMIT 会返回完整列表。行的先后顺序由此次执行决定。[SPARQL 投影与 DISTINCT](https://www.w3.org/TR/sparql11-query/#modResultDistinct)
+- **聚合与计数。** 单个无分组、无修饰的 `SELECT (COUNT(*) AS ?total)` 返回一行，`match_count` 为 `"1"`。例如底层匹配 226 条时返回 `[{"?total":"226"}]`，零匹配时返回 `[{"?total":"0"}]`。显式 `result_mode="count"` 继续只返回原引擎计数，该聚合的 `match_count` 分别为 `"226"` 和 `"0"`。计数以十进制字符串传输。
 
 ## 数据和运行状态
 
 - **建库。** 复用 `data_proc --terms data` 的 Raptor 词项处理。master 逐文件读取暂存的 RDF，用 SQLite 分配 ID 并在磁盘上排序、去重。主体和宾语共享顶点编号，谓词独立编号，数据空白节点按源文档区分。生成约 64 MiB 的整数邻接分片，上传至独立版本目录。
 - **查询。** master 的常驻 ARQ 进程解析 SPARQL，`data_proc --terms query` 与建库使用相同规范化。查询只读该版本的 `terms.sqlite`，变量 ID 只在本请求内有效。HTTP 通过 RDF 谓词、常量、方向、共享变量识别登记候选，引擎再次验证形状和布局。五边和六边的 YAGO Q4 有独立登记。LUBM Q3 对应本仓库登记的三条件版本。[Jena ARQ](https://jena.apache.org/documentation/query/arq-query-eval.html) · [LUBM 工作负载](https://github.com/ecrc/rdf-exp/tree/f39596d3d86bd7fca88208add5f94a3e782e256d/queries/individual/lubm10240/string)
-- **计算。** 常驻入口为 `run --serve DATA THREADS SOCKET_PATH`。一个数据库版本启动一组 MPI 进程，复用原有图分区。普通结果行由 C++ 匹配器在完整绑定处投影，MPI 分批传递整数行。`plan.mode=root` 表示使用能枚举绑定的根匹配器。仅求普通计数和 COUNT(*) 仍可选专用计数计划。每个会话在 MPI 日志中记录一次 `RESIDENT_GRAPH`。
+- **计算。** 常驻入口为 `run --serve DATA THREADS SOCKET_PATH`。普通 SELECT 先在当前数据库版本上执行原生计数。计数为零直接返回空列表，有结果时在同一组 MPI 进程上枚举绑定并反查词典。成功发布前核对原计数、MPI 报告的行数和实际写入的 JSON 对象数，任一不符时作业报 `RESULT_INCOMPLETE`。这会为非空普通列表多执行一次计数，基础图仅加载一次。`plan` 记录实际枚举计划或直接给出结果的计数计划。
 - **大结果。** rank 使用临时磁盘缓冲行，API 按当前版本的词典批量反查 ID 并生成 JSON 数组。成功作业的数组随作业号保存在 `$PSPARQL_HTTP_STATE/results/`，完整写入后才发送同步响应。响应按块传输。需要预留相应的磁盘空间，只展示样例时可在 SPARQL 中写 `LIMIT 20`。
 - **快照。** `manifest.json` 含 `format_version: 1`、`codec: "raptor2-nt-v1"`、`triples`、`dictionary` 和 `graph`。`dictionary` 指向 `terms.sqlite`，`graph` 列出 `graph/part-*.adj`，每项都有 `file` 与 `sha256`。字典表是 `terms(ns INTEGER,id INTEGER,term TEXT)`，两个唯一键是 `(ns,id)` 和二进制比较的 `(ns,term)`。顶点命名空间为 0，谓词为 1。加载成功的作业提供 `manifest_uri`，可直接用于再次挂载。
 - **切换与恢复。** 导入前后核对源文件清单，HDFS 输入同时比较文件校验和。切换前排空已经接单的旧版本查询。新引擎发送 READY 后，目录库以事务发布活动版本。导入失败保留旧版本，并回收失败作业的临时制品。HTTP 重启时重新校验已发布的清单、词典以及准确的图分片集合，然后重新挂载。HDFS 模式在恢复时下载一次快照以复核 SHA-256，这是冷恢复开销。运行中被中断的作业标记为失败，已经落盘的结果继续可读。已有活动库数量超过新配置的常驻库上限时，启动脚本会报告所需容量。

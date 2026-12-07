@@ -24,12 +24,16 @@ class APIError(Exception):
         return {"code": self.code, "message": str(self)}
 
 
-def digest(path):
+def stream_digest(stream):
     h = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            h.update(block)
+    for block in iter(lambda: stream.read(1 << 20), b""):
+        h.update(block)
     return h.hexdigest()
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return stream_digest(stream)
 
 
 def readonly(path):

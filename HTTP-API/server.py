@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from engine import Engine, Parser, load_profiles, signature as pattern_signature
-from results import ResultArray, RowDecoder
+from results import ResultArray, RowDecoder, count_value, open_result
 from storage import APIError, Storage, digest
 
 
@@ -284,39 +284,42 @@ class Service:
 
     def run_select(self, name, version, job_id, engine, parsed, mode, term_format):
         columns = parsed["columns"]
-        names = list(columns)
+        names = ["?" + name for name in columns]
         triples, roles = self.storage.encode_query(name, version, parsed["patterns"], columns.values())
         encoded = time.monotonic()
         key = self.profiles.get(pattern_signature(parsed["patterns"]), "-")
         aggregate = parsed["count_star"]
         selection = (roles, parsed["distinct"], parsed["offset"], parsed["limit"])
         modified = parsed["distinct"] or parsed["offset"] or parsed["limit"] is not None
-        details = {"result_mode": mode}
-        count = None
         if triples is None:
-            count, plan = "0", {"source": "dictionary", "mode": "empty"}
-        elif aggregate or (mode == "count" and not modified):
-            count, plan = engine.execute(triples, key)
-        elif mode == "count":
-            count, plan = engine.execute(triples, key, selection)
+            native_count, plan = "0", {"source": "dictionary", "mode": "empty"}
+        else:
+            # Use the same native count as a count-only client on this snapshot.
+            # DISTINCT and slices require counting the projected result.
+            native_count, plan = engine.execute(triples, key, selection if modified else None)
+        if mode == "count":
+            return {"result_mode": mode, "match_count": native_count, "plan": plan}, encoded
 
-        if mode == "bindings":
-            with ResultArray(self.results_dir, job_id) as output:
-                if aggregate:
-                    value = count if term_format == "value" else f'"{count}"^^<http://www.w3.org/2001/XMLSchema#integer>'
-                    output.append({names[0]: value})
-                elif count is None:
-                    dictionary = self.storage.location(name, version)[0] / "terms.sqlite"
-                    with closing(RowDecoder(dictionary, self.storage.converter, term_format)) as decoder:
-                        def write_rows(rows):
-                            for row in decoder.decode(names, rows):
-                                output.append(row)
-                        count, plan = engine.execute(triples, key, selection, write_rows)
-                if not aggregate and output.count != int(count):
-                    raise APIError(500, "RESULT_INCOMPLETE", "Binding count differs from the result frame")
-            details.update(variables=names, term_format=term_format, _result_bytes=output.size)
-        details.update(match_count=count, plan=plan)
-        return details, encoded
+        expected_rows = "1" if aggregate else native_count
+        with ResultArray(self.results_dir, job_id) as output:
+            if aggregate:
+                output.append({names[0]: count_value(native_count, term_format)})
+            elif native_count != "0":
+                dictionary = self.storage.location(name, version)[0] / "terms.sqlite"
+                with closing(RowDecoder(dictionary, self.storage.converter, term_format)) as decoder:
+                    def write_rows(rows):
+                        for row in decoder.decode(names, rows):
+                            output.append(row)
+                    reported, plan = engine.execute(triples, key, selection, write_rows)
+                if reported != expected_rows:
+                    raise APIError(500, "RESULT_INCOMPLETE",
+                                   f"Expected {expected_rows} rows but binding enumeration reported {reported}")
+            if output.count != int(expected_rows):
+                raise APIError(500, "RESULT_INCOMPLETE",
+                               f"Expected {expected_rows} rows but wrote {output.count} result records")
+        return {"result_mode": mode, "variables": names, "term_format": term_format,
+                "match_count": expected_rows, "plan": plan, "_result_bytes": output.size,
+                "_result_sha256": output.checksum.hexdigest()}, encoded
 
     def query(self, body, key):
         fields(body, ("database", "sparql"), ("version", "result_mode", "term_format"))
@@ -408,19 +411,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def reply(self, status, data, location=None):
         size = data.pop("_result_bytes", None)
-        payload = json.dumps(data, ensure_ascii=True, allow_nan=False).encode()
         if size is None:
+            payload = json.dumps(data, ensure_ascii=True, allow_nan=False).encode()
             self.headers_for(status, len(payload), location)
             self.wfile.write(payload)
             return
         path = self.server.service.results_dir / (data["query_id"] + ".json")
-        try:
-            rows = path.open("rb")
-        except OSError as exc:
-            raise APIError(500, "RESULT_UNAVAILABLE", "Cannot open the saved SELECT result") from exc
-        with rows:
-            if os.fstat(rows.fileno()).st_size != size:
-                raise APIError(500, "RESULT_UNAVAILABLE", "Saved SELECT result has changed")
+        with open_result(path, data, size) as (rows, size):
+            payload = json.dumps(data, ensure_ascii=True, allow_nan=False).encode()
             prefix = payload[:-1] + b',"results":'
             self.headers_for(status, len(prefix) + size + 1, location)
             try:
