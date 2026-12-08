@@ -136,10 +136,8 @@ To upgrade, keep the existing state directory and HDFS snapshot root, then resta
 
 ## 本地复验
 
-`PSPARQL_FS=local` 使用仓库提供的本地文件适配器和真正的 MPI 进程。把原始文件放入 `PSPARQL_IMPORT_ROOT` 指定的目录（默认是状态目录的 `imports`），在请求中传绝对 `file:///` URI。已有 MPI C++ 编译器时，启动脚本也会为这个模式构建引擎。完整端到端测试会自行建立临时状态目录，使用 curl 测试并发、同步等待、快照导入、版本切换和进程中断，完成后关闭测试服务。
-
-```bash
-python3 tests/http_demo.py
-```
+`PSPARQL_FS=local` 使用随 API 发布的本地文件适配器和真正的 MPI 进程。把
+`HTTP-API/demo.nt` 放入 `PSPARQL_IMPORT_ROOT` 指定的目录，在加载请求中传
+绝对 `file:///` URI，再执行上面的示例查询。已有 MPI C++ 编译器时，启动脚本也会为这个模式构建引擎。
 
 已构建的环境可用 `PSPARQL_RUNNER`、`PSPARQL_CONVERTER`、`PSPARQL_MPIEXEC`、`PSPARQL_JAVA` 和 `PSPARQL_PARSER_CP` 指定现成的二进制或 Java 类路径。自定义 runner 应将 `--serve` 的全部参数传给支持 SELECT 行协议的引擎，转换器应支持 `--terms` 和 `--values`。

@@ -69,7 +69,7 @@ def signature(patterns):
 
 def load_profiles(parser):
     registry = {}
-    yago = Path(__file__).resolve().parents[1] / "benchmarks/queries/yago2"
+    yago = Path(__file__).resolve().parent / "queries" / "yago2"
     for number, name in [(i, f"{i}.rq") for i in range(1,5)] + [(4, "variants/q4-reciprocal.rq")]:
         parsed = parser.parse((yago/name).read_text(encoding="utf-8"))
         registry[signature(parsed["patterns"])] = f"YAGO_Q{number}"

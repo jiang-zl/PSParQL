@@ -76,10 +76,10 @@ prepare() {
         export PSPARQL_IMPORT_ROOT=${PSPARQL_IMPORT_ROOT:-"$state/imports"}; mkdir -p "$PSPARQL_IMPORT_ROOT"
         if [[ -z ${PSPARQL_RUNNER:-} ]]; then
             export PSPARQL_RUNNER="$build/run"
-            if [[ ! -x $PSPARQL_RUNNER ]] || [[ -n $(find "$repo/app_gmatch" "$repo/system" "$repo/benchmarks/local_hdfs" \
+            if [[ ! -x $PSPARQL_RUNNER ]] || [[ -n $(find "$repo/app_gmatch" "$repo/system" "$api/local_hdfs" \
                          \( -name '*.h' -o -name 'run.cpp' \) -newer "$PSPARQL_RUNNER" -print -quit) ]]; then
                 need "${MPICXX:-mpic++}"
-                "${MPICXX:-mpic++}" -std=c++11 -O2 -pthread -Wno-deprecated -I"$repo/benchmarks/local_hdfs" -I"$repo/system" \
+                "${MPICXX:-mpic++}" -std=c++11 -O2 -pthread -Wno-deprecated -I"$api/local_hdfs" -I"$repo/system" \
                     "$repo/app_gmatch/run.cpp" -o "$build/run.tmp"
                 mv -f "$build/run.tmp" "$PSPARQL_RUNNER"
             fi

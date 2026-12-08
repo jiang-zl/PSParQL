@@ -1,4 +1,4 @@
-# PSParQL: Parallel SPARQL query Processing
+# PSParQL: Parallel SPARQL Query Processing
 
 We study how to exploit the inherent parallelism of parallel computing systems for intraquery parallelism during subgraph query processing over large graphs. Different from widely used hash-based parallelism techniques, we utilize and extend locality sensitive hashing based on the structures of subgraph queries to merge multiple tasks during a single subgraph query processing or multiple subgraph queries. 
 
@@ -21,8 +21,6 @@ The data input into the program needs to be in adjacency list format, as follows
 ```
 vertex-ID label \t  neighbor1-ID  neighbor1-label  neighbor1-edge-label  neighbor2-ID  neighbor2-label  neighbor2-edge-label  neighbor3-ID   neighbor3-label   neighbor3-edge-label...
 ```
-
-In the **sample_data** directory of the project, there are sample data graph and query graph.
 
 If you need to input multiple query graphs, please put multiple query graphs in one file. The id of the vertex of each query graph must be unique, and the query graphs are separated by blank lines. **In the query graph file, please use CRLF for line breaks.**
 
@@ -109,16 +107,30 @@ Before running the code, please check the following:
 
 ### Running on multiple machines
 
+The cluster wrapper accepts the HDFS data file, HDFS query file and number of
+compute threads per rank. The following commands use 12 MPICH ranks and four
+compute threads on each rank.
+
+```sh
+mpiexec -l -f ~/hosts12 -n 12 ~/PSParQL-revise/app_gmatch/run_psparql.sh /yago2/YAGO2.txt /yago2/YAGO_Q1.txt 4
+mpiexec -l -f ~/hosts12 -n 12 ~/PSParQL-revise/app_gmatch/run_psparql.sh /lubm100M/Lubm100M.txt /lubm100M/LUBM_Q1.txt 4
+```
+
+Build `app_gmatch/run` once after installing the code, distribute it to the
+ranks and keep `run.profiles` beside the executable on rank 0. The wrapper
+sets the Hadoop, Java 8 and MPICH environment and forwards the arguments
+unchanged. Rank 0 uses the query basename and encoded graph to select a
+registered plan, then broadcasts it. Profiles distinguish dataset scale, MPI
+rank count and compute-thread count. A familiar query shape can use its
+family settings on new data. Unregistered queries compare the global
+predicate counts with the actual directional degrees at query constants.
+The `QUERY_PROFILE` line identifies the selection.
+
 You can use the `mpiexec` command to run the program on multiple machines, the command is as follows:
 
 ```shell
 mpiexec -n <N> -f <hosts> ./run <data_graph_path> <query_graph_path> <t>
 
-# mv run ~
-# cd ~
-# scp run slave1:~
-# scp run slave2:~
-# mpiexec --allow-run-as-root -mca btl_tcp_if_include eno1 -host master,slave1,slave2 -n 3 ./run /psp/sample_data/data_graph_edge1_2.txt /psp/sample_data/query_graph_edge1.txt 3
 ```
 
 where **N** is the number of machines/processes, **hosts** is the hosts file, **data_graph_path** is the HDFS path of the data graph, **query_graph_path** is the HDFS path of the query graph, and **t** is the number of threads per machine/process.
@@ -129,15 +141,30 @@ If you only want to test on a single machine, you can execute the following comm
 
 ```shell
 ./run <data_graph_path> <query_graph_path> <t>
-# ./runWithEnv ./run /psp/sample_data/data_graph_edge1_2.txt /psp/sample_data/query_graph_edge1.txt 2
 ```
 
-### Results of the run
+### Update a running installation
 
-For `data_graph_edge1_2.txt` with `query_graph_edge1.txt`, the final count is:
+On the MPI coordinator, the updater fast-forwards the checkout from GitHub
+`master`, builds the C++ engine and verifies deployment on the configured
+ranks. Restart the HTTP service to load the updated API and reopen its snapshots.
 
-```text
-the number of matching results for query is: 6
+```bash
+PSPARQL_REPO="$PWD" bash scripts/update_cluster.sh &&
+  bash HTTP-API/service.sh restart
+```
+
+Keep the existing HTTP state directory and HDFS snapshot root. A published
+database can be queried again once its status is `ready`.
+[HTTP API and initial setup](HTTP-API/README.md) · [Web workbench](https://github.com/jiang-zl/web-PSPARQL)
+
+If your old updater still targets `revise`, run the updater from the fetched
+`master` once to bring that checkout forward.
+
+```bash
+git fetch origin refs/heads/master:refs/remotes/origin/master &&
+  PSPARQL_REPO="$PWD" bash <(git show origin/master:scripts/update_cluster.sh) &&
+  bash HTTP-API/service.sh restart
 ```
 
 ## Single-query edge grouping
@@ -152,6 +179,7 @@ explicitly and a fifth sets the maximum seeds per task
 | `root` | Root-task execution from the previous revise version. |
 | `edge` | One task per distinct ordered binding of the initial directed query edge. |
 | `endpoint`, `random` | Batch by the first bound endpoint or shuffle edges into bounded batches. |
+| `balanced` | Fill fixed-size batches of qualified edges across rank boundaries and distribute whole batches round-robin. |
 | `plain` | Hash the two endpoints' complete neighbor sets. |
 | `full` | WISE-style QPMH. A separate MinHash coordinate for each endpoint, direction and required property. |
 | `residual` | Use only property groups needed by later query roles. |
@@ -168,24 +196,14 @@ a terminal role's cardinality only when all its constraints depend exclusively
 on the fixed seed, retaining SPARQL row multiplicity.
 
 Set `PSPARQL_STATS=1` on the launching rank for aggregate counters.
+`PSPARQL_FOOTPRINT=tasks` measures per-task vertices, triples and the maximum
+retained triples without building the global union. Use `PSPARQL_ABLATION` to
+change only the grouping after runtime plan selection. `single`, `balanced`,
+`full`, `reuse`, `shuffle-full` and `shuffle-reuse` use the same starting edge,
+direction, filters and matching order. `hash` is an additional unsketched
+control. `PSPARQL_ABLATION_BATCH` sets a common ceiling for the controls.
 `PSPARQL_FOOTPRINT=1` additionally takes an exact census of vertices and
 directed triples retained in each task; enable this on small diagnostic runs.
 The excess of total copies over global distinct items measures cross-task
-duplication. [Benchmark instructions and measurements](benchmarks/README.md).
-
-## Count regression tests
-
-Build the matcher on the deployment machine before distributing it to workers.
-For small test graphs, a trace build emits each complete binding. The regression
-script compares their multiset and the reported count against a triple-pattern
-join. Use the same binary on all MPI ranks.
-
-```sh
-make -B -C app_gmatch CXXFLAGS=-DPSPARQL_TRACE_BINDINGS
-python3 tests/rdf_terms.py data_proc/data_proc
-python3 tests/rdf_counts.py --hdfs-root /tmp --threads 2 -- mpiexec -n 4 /absolute/path/to/run
-```
-
-Repeat with `CXXFLAGS="-DPSPARQL_TRACE_BINDINGS -DENABLE_QUERY_GRAPH_COMBINE=0"`
-to check task merging. Rebuild without the trace flag for benchmarks. With a
-normal build the test runner accepts `--counts-only`.
+duplication. A build with `CXXFLAGS=-DPSPARQL_TRACE_BINDINGS` emits complete
+bindings for small diagnostics. Use the same binary on every MPI rank.

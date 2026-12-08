@@ -4,6 +4,7 @@
 /app_gmatch/run_psparql.sh
 /app_gmatch/.run-update.*
 /.psparql-backup.*/
+/.psparql-update.*/
 /data_proc/data_proc
 
 # MPI outputs, debug dumps and local scratch files
@@ -24,7 +25,9 @@ __pycache__/
 # Research inputs and local experiment material
 /ref-paper/
 /scratch/
-/benchmarks/results/
-/benchmarks/query_profiles.tsv
-/benchmarks/register_query_profiles.py
-/tests/test_cluster_ablation.py
+/docs/
+/benchmark/
+/benchmarks/
+/sample_data/
+/test/
+/tests/

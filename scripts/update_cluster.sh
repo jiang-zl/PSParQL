@@ -7,6 +7,9 @@ hosts=${PSPARQL_HOSTS:-"$HOME/hosts12"}
 ranks=${PSPARQL_RANKS:-12}
 cd -- "$repo"
 app="$(pwd -P)/app_gmatch"
+if [[ ${1:-} != --verify && ! -e "$app/run_psparql.sh" && ! -L "$app/run_psparql.sh" ]]; then
+    install -m 755 HTTP-API/cluster-launch.sh "$app/run_psparql.sh"
+fi
 [[ -x "$app/run_psparql.sh" ]] || { echo "Missing site launcher: $app/run_psparql.sh" >&2; exit 1; }
 [[ -r "$hosts" ]] || { echo "Missing MPI host file: $hosts" >&2; exit 1; }
 
@@ -28,21 +31,18 @@ fi
 if [[ ${1:-} == --current && $# == 1 ]]; then
     target=$(git rev-parse HEAD)
 elif [[ $# == 0 ]]; then
-    git fetch origin refs/heads/revise:refs/remotes/origin/revise
-    target=$(git rev-parse refs/remotes/origin/revise)
-    if [[ $(git symbolic-ref --quiet --short HEAD || true) != revise ]]; then
-        git checkout revise
-    fi
+    git fetch origin refs/heads/master:refs/remotes/origin/master
+    target=$(git rev-parse refs/remotes/origin/master)
 else
     echo "usage: update_cluster.sh [--current|--verify]" >&2
     exit 2
 fi
 git merge-base --is-ancestor HEAD "$target" || {
-    echo "Local revise has commits outside origin/revise. Check git status before updating." >&2
+    echo "This checkout has commits outside origin/master. Check git status before updating." >&2
     exit 1
 }
 
-stage=$(mktemp -d)
+stage=$(mktemp -d "$(pwd -P)/.psparql-update.XXXXXX")
 saved=()
 restore_local_files() {
     local path backup=''
@@ -82,13 +82,14 @@ else
 fi
 make -B -C "$stage/build/app_gmatch" run
 
-# Keep cluster-generated files when the incoming commit retires them. Adopt
-# matching untracked source files from an earlier manual installation.
+# Keep local research files and cluster outputs when the incoming commit
+# retires them. Adopt matching untracked files from an earlier installation.
 git diff --no-renames --name-status -z --diff-filter=AD HEAD "$target" > "$stage/paths"
 while IFS= read -r -d '' change && IFS= read -r -d '' path; do
     [[ -f "$path" && ! -L "$path" ]] || continue
     if [[ $change == D ]]; then
         case "$path" in
+            docs/*|benchmark/*|benchmarks/*|sample_data/*|test/*|tests/*) ;;
             app_gmatch/report/*|app_gmatch/partition[0-9]*.txt|app_gmatch/hs_err_pid*.log|app_gmatch/.host.swp|app_gmatch/1|app_gmatch/run-backup) ;;
             *) continue ;;
         esac
