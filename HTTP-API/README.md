@@ -8,7 +8,7 @@
 
 ```bash
 cd ~/PSParQL-revise
-git pull --ff-only origin revise
+git pull --ff-only origin master
 ./HTTP-API/service.sh start
 ./HTTP-API/service.sh status
 ```
@@ -104,6 +104,25 @@ JSON
 - **值。** 默认 `term_format="value"` 返回字符串。IRI 返回完整地址，字面量返回词法值（例如整数词项 `"01"` 返回字符串 `01`），空白节点返回快照内的 `_:` 标识。需要保留 IRI 与字面量的区别、语言或数据类型时，传 `"term_format":"ntriples"`，例如可分别得到 `"Same"@en` 与 `"Same"@fr`。
 - **行数。** 每个包含 `results` 的成功响应都满足 `len(results) == int(match_count)`。普通 SELECT 保留重复行。`DISTINCT` 在所有 rank 的投影 RDF 词项上去重，然后应用 `OFFSET` 和 `LIMIT`。省略 LIMIT 会返回完整列表。行的先后顺序由此次执行决定。[SPARQL 投影与 DISTINCT](https://www.w3.org/TR/sparql11-query/#modResultDistinct)
 - **聚合与计数。** 单个无分组、无修饰的 `SELECT (COUNT(*) AS ?total)` 返回一行，`match_count` 为 `"1"`。例如底层匹配 226 条时返回 `[{"?total":"226"}]`，零匹配时返回 `[{"?total":"0"}]`。显式 `result_mode="count"` 继续只返回原引擎计数，该聚合的 `match_count` 分别为 `"226"` 和 `"0"`。计数以十进制字符串传输。
+
+## web-PSPARQL workbench
+
+HTTP API 3.1 adds the workbench operations below. Existing clients can continue to use the original load and query requests.
+
+| Operation | API |
+|---|---|
+| See databases, allowed nodes, upload limit, resident slots and snapshot usage | `GET /resources/` |
+| Stage one uncompressed NT file | `POST /uploads/` with `application/octet-stream` and `Content-Length`. Pass `{"format":"ntriples","upload_id":"up_…"}` as the load source. |
+| Set compute resources | Add `execution: {"nodes": 6, "threads_per_node": 4, "overrides": {"worker3": 2}}` to a load request, or send it with the database and active version to `POST /configure/`. |
+| Pause or resume a resident database | `POST /pause/` pauses an idle session. `POST /configure/` with the database and active version resumes its saved configuration. |
+| Retire generated snapshots | `POST /remove_graph/` accepts database, active version and `last_used` from the resource listing. The service checks that the graph is idle, unchanged and unpinned. |
+| Reopen a recent result | `GET /history/` lists the most recent 20 completed queries across users. `GET /query/?query_id=…` returns the saved result. |
+
+The configured hostfile supplies distinct cluster hosts, with the coordinator first. A workbench layout uses up to 12 hosts with one MPI rank per host. Override names must be in the selected prefix of the hostfile. The query and database APIs report the host and configured compute threads for each MPI rank. A configuration change drains admitted queries and restarts the session on the existing snapshot. Pausing releases a resident slot and preserves the graph on disk.
+
+Workbench limits can be set in `service.env`. `PSPARQL_MAX_THREADS_PER_NODE` defaults to the configured `PSPARQL_THREADS`, `PSPARQL_UPLOAD_LIMIT_BYTES` to 256 MiB, `PSPARQL_GRAPH_QUOTA_BYTES` to 128 GiB of logical snapshot data, and `PSPARQL_DISK_RESERVE_BYTES` to 1 GiB on the staging filesystem. `PSPARQL_HDFS_REPLICATION` sets the space estimate used before publishing to HDFS (default 3). `PSPARQL_PINNED_DATABASES` is a comma-separated list of graph names protected from snapshot removal (default `lubm100m,yago2`). Original HDFS input files remain in place. Keep the local source file for a browser-uploaded graph if you plan to rebuild it after removal.
+
+To upgrade, keep the existing state directory and HDFS snapshot root, then restart the service. Published databases are reopened from their snapshots. Retain the cluster host inventory and thread limits needed by any stored layouts. The 20-entry history is a shared index to saved query results; the original query-ID retrieval contract still applies.
 
 ## 数据和运行状态
 

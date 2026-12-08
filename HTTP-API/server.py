@@ -18,9 +18,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
+from cluster import Cluster
 from engine import Engine, Parser, load_profiles, signature as pattern_signature
 from results import ResultArray, RowDecoder, count_value, open_result
 from storage import APIError, Storage, digest
+from workbench import Workbench
 
 
 def identifier(value):
@@ -51,6 +53,7 @@ class Service:
     def __init__(self, state):
         self.state = state
         self.storage = Storage(state)
+        self.cluster = Cluster()
         self.parser = Parser()
         self.profiles = load_profiles(self.parser)
         self.cv = threading.Condition()
@@ -75,6 +78,7 @@ class Service:
                 version TEXT NOT NULL, status TEXT NOT NULL, idem TEXT, fingerprint TEXT NOT NULL,
                 details TEXT NOT NULL DEFAULT '{}', UNIQUE(kind,db,idem));
         """)
+        self.workspace = Workbench(state, self.catalog, self.cv, self.storage)
         self.results_dir = state / "results"
         self.results_dir.mkdir(exist_ok=True)
         with self.catalog:
@@ -84,7 +88,7 @@ class Service:
         # between publishing the array and committing the successful result.
         for (job_id,) in self.catalog.execute("SELECT id FROM jobs WHERE kind='query' AND status='failed'"):
             ResultArray(self.results_dir, job_id).discard()
-        published = self.catalog.execute("SELECT count(*) FROM databases WHERE active IS NOT NULL").fetchone()[0]
+        published = self.resident_count()
         if published > self.max_databases:
             self.parser.close()
             self.catalog.close()
@@ -96,6 +100,15 @@ class Service:
 
     def dbrow(self, name):
         return self.catalog.execute("SELECT * FROM databases WHERE name=?", (name,)).fetchone()
+
+    def resident_count(self):
+        return self.catalog.execute("""SELECT count(*) FROM databases d JOIN jobs j ON j.id=d.last_load
+            WHERE (d.active IS NOT NULL AND NOT EXISTS(SELECT 1 FROM paused_graphs p WHERE p.db=d.name))
+               OR j.status NOT IN ('ready','failed')""").fetchone()[0]
+
+    def admit_database(self):
+        if self.resident_count() >= self.max_databases:
+            raise APIError(429, "DATABASE_CAPACITY", "All resident slots are in use. Pause an idle database and try again.")
 
     def job(self, kind, job_id):
         row = self.catalog.execute("SELECT * FROM jobs WHERE kind=? AND id=?", (kind, job_id)).fetchone()
@@ -116,10 +129,12 @@ class Service:
             raise APIError(409, "IDEMPOTENCY_CONFLICT", "Key already used with different request parameters")
         return row[0] if row else None
 
-    def update(self, job_id, status, details=None):
+    def update(self, job_id, status, details=None, history_label=None):
         with self.cv, self.catalog:
             self.catalog.execute("UPDATE jobs SET status=?,details=? WHERE id=?",
                                  (status, json.dumps(details or {}), job_id))
+            if history_label is not None:
+                self.workspace.append_history(job_id, history_label)
             self.cv.notify_all()
 
     def database(self, name):
@@ -130,43 +145,130 @@ class Service:
         if slot.switching:
             status = "switching" if row["active"] else "loading"
         elif row["active"]:
-            status = "ready" if slot.engine and slot.engine.alive() else "recovering"
+            status = "paused" if self.workspace.paused(name) else "ready" if slot.engine and slot.engine.alive() else "recovering"
         else:
-            status = "failed" if self.job("load", row["last_load"])["status"] == "failed" else "loading"
-        return {"database": name, "active_version": row["active"], "status": status, "last_load_id": row["last_load"]}
+            phase = self.job("load", row["last_load"])["status"]
+            status = ("removed" if self.workspace.removed(name) else "failed") if phase in ("failed", "ready") else "loading"
+        result = {"database": name, "active_version": row["active"], "status": status, "last_load_id": row["last_load"]}
+        if status == "ready" and slot.engine.execution:
+            result["execution"] = slot.engine.execution
+        return result
+
+    def resources(self):
+        sizes = self.workspace.sizes()
+        items = []
+        for name, slot in self.slots.items():
+            db = self.database(name)
+            job = self.job("load", db["last_load_id"])
+            active_job = job["status"] not in ("ready", "failed")
+            pinned = name in self.workspace.pinned
+            db.update(last_used=self.workspace.activity(name), size_bytes=sizes.get(name), pinned=pinned,
+                      removable=bool(db["active_version"] and not (pinned or slot.pending or slot.switching or active_job)),
+                      can_pause=db["status"] == "ready" and not (slot.pending or active_job))
+            db["load"] = {key: job[key] for key in ("load_id", "version", "status", "error") if key in job}
+            items.append(db)
+        items.sort(key=lambda item: (item["last_used"] or 0, item["database"]))
+        return {"cluster": self.cluster.settings(), "storage": self.workspace.usage(),
+                "upload_limit_bytes": self.workspace.upload_limit, "databases": items,
+                "resident": {"used": self.resident_count(), "limit": self.max_databases}}
 
     def load(self, body, key):
-        fields(body, ("database", "source"))
+        fields(body, ("database", "source"), ("execution",))
         name = identifier(body["database"])
-        self.storage.source(body["source"])
         signature = fingerprint(body)
+        source = body["source"]
+        uploaded = isinstance(source, dict) and "upload_id" in source
+        if not uploaded:
+            self.storage.source(source)
         with self.cv:
             prior = self.replay("load", name, key, signature)
             if prior:
                 result = self.job("load", prior)
                 return (200 if result["status"] in ("ready", "failed") else 202), result
+            layout = self.cluster.selection(body["execution"]) if "execution" in body else None
             row = self.dbrow(name)
             if row and self.job("load", row["last_load"])["status"] not in ("ready", "failed"):
                 raise APIError(409, "LOAD_IN_PROGRESS", "A version is already loading")
-            if not row or not row["active"]:
-                occupied = self.catalog.execute("""SELECT count(*) FROM databases d JOIN jobs j ON j.id=d.last_load
-                    WHERE d.active IS NOT NULL OR j.status NOT IN ('failed','ready')""").fetchone()[0]
-                if occupied >= self.max_databases:
-                    raise APIError(429, "DATABASE_CAPACITY", "Configured resident database capacity reached")
+            if row and self.slots[name].switching:
+                raise APIError(409, "DB_BUSY", "Wait for this graph operation to finish.")
+            if not row or not row["active"] or self.workspace.paused(name):
+                self.admit_database()
             job_id, version = "ld_" + uuid4().hex, "v_" + uuid4().hex
-            with self.catalog:
-                self.catalog.execute("INSERT INTO jobs(id,kind,db,version,status,idem,fingerprint) VALUES(?,?,?,?,?,?,?)",
-                                     (job_id, "load", name, version, "queued", key, signature))
-                self.catalog.execute("INSERT OR IGNORE INTO databases VALUES(?,NULL,?)", (name, job_id))
-                self.catalog.execute("UPDATE databases SET last_load=? WHERE name=?", (job_id, name))
-                self.catalog.execute("INSERT INTO candidates VALUES(?,?)", (name, version))
-            self.slots.setdefault(name, Slot())
-            threading.Thread(target=self.build, args=(name, version, job_id, body["source"]), daemon=True).start()
+            upload = self.workspace.claim_upload(source) if uploaded else None
+            try:
+                self.enqueue_load(name, version, job_id, signature, key, layout, source, upload)
+            except Exception:
+                if upload is not None:
+                    self.workspace.release_upload(upload, keep=True)
+                raise
             return 202, self.job("load", job_id)
 
-    def attach(self, name, version):
+    def enqueue_load(self, name, version, job_id, signature, key, layout, source=None, upload=None):
+        with self.catalog:
+            self.catalog.execute("INSERT INTO jobs(id,kind,db,version,status,idem,fingerprint) VALUES(?,?,?,?,?,?,?)",
+                                 (job_id, "load", name, version, "queued", key, signature))
+            self.catalog.execute("INSERT OR IGNORE INTO databases VALUES(?,NULL,?)", (name, job_id))
+            self.catalog.execute("UPDATE databases SET last_load=? WHERE name=?", (job_id, name))
+            if source is not None:
+                self.catalog.execute("INSERT INTO candidates VALUES(?,?)", (name, version))
+        self.slots.setdefault(name, Slot())
+        threading.Thread(target=self.build, args=(name, version, job_id, source, layout, upload), daemon=True).start()
+
+    def configure(self, body, key):
+        fields(body, ("database", "version"), ("execution",))
+        name, version = identifier(body["database"]), identifier(body["version"])
+        signature = "configure:" + fingerprint(body)
+        with self.cv:
+            prior = self.replay("load", name, key, signature)
+            if prior:
+                result = self.job("load", prior)
+                return (200 if result["status"] in ("ready", "failed") else 202), result
+            db = self.database(name)
+            if db["active_version"] != version:
+                raise APIError(409, "VERSION_MISMATCH", "The database version changed. Refresh and retry.")
+            if db["status"] not in ("ready", "paused") or self.job("load", db["last_load_id"])["status"] not in ("ready", "failed"):
+                raise APIError(409, "DB_BUSY", "Wait for this database's current operation to finish.")
+            if db["status"] == "paused":
+                self.admit_database()
+            layout = self.cluster.selection(body["execution"]) if "execution" in body else self.workspace.placement(name, version)
+            job_id = "ld_" + uuid4().hex
+            self.enqueue_load(name, version, job_id, signature, key, layout)
+            return 202, self.job("load", job_id)
+
+    def detach_graph(self, body, remove):
+        fields(body, ("database", "version", "last_used") if remove else ("database", "version"))
+        name, version = identifier(body["database"]), identifier(body["version"])
+        with self.cv:
+            db = self.database(name)
+            slot = self.slots[name]
+            if remove and name in self.workspace.pinned:
+                raise APIError(409, "PINNED_GRAPH", "This graph is protected by the server configuration.")
+            if db["active_version"] != version or (remove and self.workspace.activity(name) != body["last_used"]):
+                raise APIError(409, "GRAPH_CHANGED", "This graph changed or was queried. Review the latest storage list.")
+            if (slot.switching or slot.pending or self.job("load", db["last_load_id"])["status"] not in ("ready", "failed")
+                    or not slot.change.acquire(False)):
+                raise APIError(409, "DB_BUSY", "This graph is being loaded or queried.")
+            slot.switching = True
+        try:
+            if slot.engine:
+                slot.engine.close()
+            with self.cv, self.catalog:
+                if remove:
+                    self.workspace.retire(name)
+                    self.catalog.execute("UPDATE databases SET active=NULL WHERE name=?", (name,))
+                else:
+                    self.workspace.pause(name)
+                slot.engine = None
+            return {"database": name, "status": "removing" if remove else "paused"}
+        finally:
+            with self.cv:
+                slot.switching = False
+                slot.change.release()
+                self.cv.notify_all()
+
+    def attach(self, name, version, layout):
         folder, base = self.storage.location(name, version)
-        engine = Engine(base + "/graph", folder / "mpi.log")
+        engine = Engine(base + "/graph", folder / "mpi.log", self.cluster.restore(layout))
         with self.cv:
             if self.stopping.is_set():
                 raise APIError(503, "ENGINE_UNAVAILABLE", "Service stopping")
@@ -183,15 +285,10 @@ class Service:
                 self.starting.discard(engine)
             raise
 
-    def build(self, name, version, job_id, source):
+    def activate(self, name, version, job_id, layout, size=None, checksum=None):
         slot = self.slots[name]
         candidate = None
         try:
-            with self.build_slot:
-                if self.stopping.is_set():
-                    raise APIError(503, "ENGINE_RESTARTED", "Service stopping")
-                folder = self.storage.build(name, version, source, lambda status: self.update(job_id, status))
-            checksum = digest(folder / "manifest.json")
             with slot.change:
                 with self.cv:
                     slot.switching = True
@@ -202,16 +299,23 @@ class Service:
                     old, slot.engine = slot.engine, None
                 if old:
                     old.close()
-                candidate = self.attach(name, version)
+                candidate = self.attach(name, version, layout)
                 with self.cv:
                     if self.stopping.is_set():
                         raise APIError(503, "ENGINE_RESTARTED", "Service stopping")
                     with self.catalog:
-                        self.catalog.execute("INSERT INTO versions VALUES(?,?,?)", (name, version, checksum))
-                        self.catalog.execute("DELETE FROM candidates WHERE version=?", (version,))
-                        self.catalog.execute("UPDATE databases SET active=? WHERE name=?", (version, name))
+                        if size is not None:
+                            self.catalog.execute("INSERT INTO versions VALUES(?,?,?)", (name, version, checksum))
+                            self.workspace.remember_size(name, version, size)
+                            self.catalog.execute("DELETE FROM candidates WHERE version=?", (version,))
+                            self.catalog.execute("UPDATE databases SET active=? WHERE name=?", (version, name))
+                        self.workspace.save_placement(name, version, layout)
+                        self.workspace.activate(name)
+                        details = {"manifest_uri": self.storage.manifest_uri(name, version)}
+                        if candidate.execution:
+                            details["execution"] = candidate.execution
                         self.catalog.execute("UPDATE jobs SET status='ready', details=? WHERE id=?",
-                            (json.dumps({"manifest_uri":self.storage.manifest_uri(name, version)}), job_id))
+                                             (json.dumps(details), job_id))
                     slot.engine = candidate
                     self.starting.discard(candidate)
                     slot.switching = False
@@ -219,16 +323,41 @@ class Service:
         except Exception as exc:
             if candidate:
                 candidate.close(force=True)
-            logging.exception("Load %s failed", job_id)
-            error = exc if isinstance(exc, APIError) else APIError(500, "LOAD_FAILED", str(exc))
             with self.cv:
                 self.starting.discard(candidate)
                 slot.switching = False
-                self.update(job_id, "failed", {"error": error.payload()})
+            raise
+
+    def build(self, name, version, job_id, source, layout, upload):
+        try:
+            if source is None:
+                self.activate(name, version, job_id, layout)
+            else:
+                with self.build_slot:
+                    if self.stopping.is_set():
+                        raise APIError(503, "ENGINE_RESTARTED", "Service stopping")
+                    folder, size = self.storage.build(name, version, source, lambda status: self.update(job_id, status),
+                                                      self.workspace.admit_snapshot, upload)
+                    self.activate(name, version, job_id, layout, size, digest(folder / "manifest.json"))
+        except Exception as exc:
+            logging.exception("Load %s failed", job_id)
+            error = exc if isinstance(exc, APIError) else APIError(500, "LOAD_FAILED", str(exc))
+            self.update(job_id, "failed", {"error": error.payload()})
+        finally:
+            if upload is not None:
+                self.workspace.release_upload(upload)
 
     def watch(self):
         cleanup_after = 0
+        workspace_cleanup = 0
         while not self.stopping.is_set():
+            if time.monotonic() >= workspace_cleanup:
+                try:
+                    self.workspace.expire_uploads()
+                    self.workspace.cleanup_retired()
+                except OSError:
+                    logging.exception("Workspace cleanup failed")
+                workspace_cleanup = time.monotonic() + 5
             if time.monotonic() >= cleanup_after:
                 with self.cv:
                     garbage = self.catalog.execute("""SELECT c.* FROM candidates c JOIN jobs j
@@ -245,7 +374,8 @@ class Service:
             with self.cv:
                 targets = [(name, slot) for name, slot in self.slots.items()
                            if not slot.switching and not slot.pending and time.monotonic() >= slot.retry_at and
-                           self.dbrow(name)["active"] and (not slot.engine or not slot.engine.alive())]
+                           self.dbrow(name)["active"] and not self.workspace.paused(name)
+                           and (not slot.engine or not slot.engine.alive())]
             for name, slot in targets:
                 if not slot.change.acquire(False):
                     continue
@@ -253,18 +383,21 @@ class Service:
                     with self.cv:
                         if slot.engine and slot.engine.alive():
                             continue
-                        old, slot.engine = slot.engine, None
                         version = self.dbrow(name)["active"]
+                        if not version or self.workspace.paused(name):
+                            continue
+                        old, slot.engine = slot.engine, None
+                        layout = self.workspace.placement(name, version)
                         checksum = self.catalog.execute("SELECT manifest_sha FROM versions WHERE db=? AND version=?",
                                                         (name,version)).fetchone()[0]
                     if old:
                         old.close(force=True)
-                    if version:
-                        self.storage.verify_version(name, version, checksum)
-                        engine = self.attach(name, version)
-                        with self.cv:
-                            slot.engine = engine
-                            self.starting.discard(engine)
+                    size = self.storage.verify_version(name, version, checksum)
+                    engine = self.attach(name, version, layout)
+                    with self.cv, self.catalog:
+                        self.workspace.remember_size(name, version, size)
+                        slot.engine = engine
+                        self.starting.discard(engine)
                 except Exception:
                     logging.exception("Recovering database %s failed", name)
                     slot.retry_at = time.monotonic() + 5
@@ -322,13 +455,16 @@ class Service:
                 "_result_sha256": output.checksum.hexdigest()}, encoded
 
     def query(self, body, key):
-        fields(body, ("database", "sparql"), ("version", "result_mode", "term_format"))
+        fields(body, ("database", "sparql"), ("version", "result_mode", "term_format", "label"))
         name = identifier(body["database"])
         if "version" in body:
             identifier(body["version"])
         text = body["sparql"]
         mode = body.get("result_mode", "bindings")
         term_format = body.get("term_format", "value")
+        label = body.get("label", "SPARQL query")
+        if not isinstance(label, str) or not label.strip() or len(label) > 160 or any(ord(c) < 32 for c in label):
+            raise APIError(400, "BAD_REQUEST", "A query label must be 1 to 160 characters.")
         if not isinstance(text, str) or not text.strip() or mode not in ("bindings", "count"):
             raise APIError(400, "BAD_REQUEST", "Expected SPARQL text and bindings or count mode")
         if term_format not in ("value", "ntriples") or (mode == "count" and "term_format" in body):
@@ -368,6 +504,7 @@ class Service:
                 with self.catalog:
                     self.catalog.execute("INSERT INTO jobs(id,kind,db,version,status,idem,fingerprint) VALUES(?,?,?,?,?,?,?)",
                                          (job_id,"query",name,version,"queued",key,signature))
+                    self.workspace.touch(name)
                 slot.pending += 1
                 engine = slot.engine
             try:
@@ -379,12 +516,14 @@ class Service:
                     end = time.monotonic()
                     details["timing_ms"] = {"queue": round(1000*(admitted-start),3), "encode": round(1000*(encoded-admitted),3),
                                             "execute": round(1000*(end-encoded),3)}
-                    self.update(job_id, "succeeded", details)
+                    if engine.execution:
+                        details["execution"] = engine.execution
+                    self.update(job_id, "succeeded", details, history_label=label)
             except Exception as exc:
                 logging.exception("Query %s failed", job_id)
                 ResultArray(self.results_dir, job_id).discard()
                 error = exc if isinstance(exc, APIError) else APIError(500, "QUERY_FAILED", str(exc))
-                self.update(job_id, "failed", {"error": error.payload()})
+                self.update(job_id, "failed", {"error": error.payload()}, history_label=label)
             finally:
                 with self.cv:
                     slot.pending -= 1
@@ -441,9 +580,23 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch(self):
         path = urlsplit(self.path)
         service = self.server.service
-        if path.path not in ("/load_db/", "/query/"):
+        if self.command == "GET" and path.path in ("/resources/", "/history/") and not path.query:
+            with service.cv:
+                data = service.resources() if path.path == "/resources/" else service.workspace.history()
+            return self.reply(200, data)
+        if self.command == "POST" and path.path == "/uploads/" and not path.query:
+            if self.headers.get_content_type() != "application/octet-stream" or self.headers.get("Transfer-Encoding"):
+                raise APIError(415, "INVALID_UPLOAD", "Send a single NT file as application/octet-stream.")
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+            except ValueError as exc:
+                raise APIError(411, "LENGTH_REQUIRED", "Provide the file length.") from exc
+            return self.reply(201, service.workspace.upload(self.rfile, length))
+        if path.path not in ("/load_db/", "/query/", "/configure/", "/pause/", "/remove_graph/"):
             raise APIError(404, "NOT_FOUND", "Unknown route")
         if self.command == "GET":
+            if path.path in ("/configure/", "/pause/", "/remove_graph/"):
+                raise APIError(405, "METHOD_NOT_ALLOWED", "Use POST for this operation.")
             params = parse_qs(path.query, keep_blank_values=True)
             if len(params) != 1 or any(len(v) != 1 for v in params.values()):
                 raise APIError(400, "BAD_REQUEST", "Supply one job or database selector")
@@ -471,6 +624,13 @@ class Handler(BaseHTTPRequestHandler):
         if path.path == "/load_db/":
             status, result = service.load(body, key)
             return self.reply(status, result, "/load_db/?load_id=" + result["load_id"])
+        if path.path == "/configure/":
+            status, result = service.configure(body, key)
+            return self.reply(status, result, "/load_db/?load_id=" + result["load_id"])
+        if path.path == "/remove_graph/":
+            return self.reply(202, service.detach_graph(body, remove=True))
+        if path.path == "/pause/":
+            return self.reply(200, service.detach_graph(body, remove=False))
         result = service.query(body, key)
         status = 200
         if result["status"] == "failed":

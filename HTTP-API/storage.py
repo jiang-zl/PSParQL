@@ -57,6 +57,10 @@ class Storage:
         user = os.environ.get("HADOOP_USER_NAME") or getpass.getuser()
         self.root = os.environ.get("PSPARQL_HDFS_ROOT", f"/user/{user}/psparql-http").rstrip("/")
         self.converter = os.environ["PSPARQL_CONVERTER"]
+        self.reserve_bytes = int(os.environ.get("PSPARQL_DISK_RESERVE_BYTES", str(1 << 30)))
+        self.replication = int(os.environ.get("PSPARQL_HDFS_REPLICATION", "3"))
+        if self.reserve_bytes < 0 or self.replication < 1:
+            raise ValueError("Invalid disk reserve or HDFS replication setting")
         if not self.local and (not self.root.startswith("/") or ".." in Path(self.root).parts):
             raise ValueError("PSPARQL_HDFS_ROOT must be an absolute HDFS directory")
 
@@ -100,6 +104,22 @@ class Storage:
             checks.append(self.dfs("-checksum", *files[i:i+64], output=True))
         return listing, checks
 
+    def disk_space(self, required=0):
+        usable = max(0, shutil.disk_usage(self.base).free - self.reserve_bytes)
+        if required > usable or usable == 0:
+            raise APIError(507, "LOCAL_STORAGE_FULL", "The server has insufficient staging space. Free storage and retry.")
+        return usable
+
+    @staticmethod
+    def folder_size(folder):
+        return sum(p.stat().st_size for p in folder.rglob("*") if p.is_file())
+
+    def snapshot_size(self, database, version):
+        folder, remote = self.location(database, version)
+        if self.local:
+            return self.folder_size(folder)
+        return int(self.dfs("-du", "-s", remote, output=True).split()[0])
+
     def location(self, database, version):
         folder = self.base / database / version
         return folder, str(folder) if self.local else f"{self.root}/{database}/{version}"
@@ -130,28 +150,34 @@ class Storage:
                 path = published / member["file"]
                 if path.is_symlink() or not path.is_file() or digest(path) != member["sha256"]:
                     raise APIError(422, "SNAPSHOT_MISMATCH", "Published snapshot checksum changed")
+            size = self.folder_size(published)
             if not self.local:
                 folder.mkdir(exist_ok=True)
                 for member in ("terms.sqlite", "manifest.json"):
                     (published / member).replace(folder / member)
+            return size
 
-    def build(self, database, version, source, phase):
+    def build(self, database, version, source, phase, admit, upload=None):
         folder, remote = self.location(database, version)
         folder.parent.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".build-" + version + "-", dir=folder.parent) as temp:
             work = Path(temp)
             out = work / "snapshot"
             out.mkdir()
-            src = self.source(source)
+            self.disk_space()
+            src = upload if upload is not None else self.source(source)
             if source["format"] == "ntriples":
                 phase("encoding")
-                if not self.local:
+                download = not self.local and upload is None
+                if download:
                     hdfs_source = src
                     before = self.source_stamp(hdfs_source)
+                    self.disk_space(sum(int(line.split(None, 7)[4]) for line in before[0].splitlines()
+                                        if line.startswith("-")))
                     self.dfs("-get", src, work / "input")
                     src = work / "input"
-                self.encode(src, work, out)
-                if not self.local and self.source_stamp(hdfs_source) != before:
+                self.encode(src, work, out, uploaded=upload is not None)
+                if download and self.source_stamp(hdfs_source) != before:
                     raise APIError(409, "SOURCE_CHANGED", "HDFS source changed during import")
                 phase("validating")
             else:
@@ -177,23 +203,29 @@ class Storage:
                         raise APIError(422, "SNAPSHOT_MISMATCH", f"Checksum mismatch in {name}")
                 self.check_ids(out, manifest)
             self.read_manifest(out)
+            size = self.folder_size(out)
+            self.disk_space()
+            admit(size)
             if not self.local:
+                available = int(self.dfs("-df", "/", output=True).splitlines()[-1].split()[3])
+                if available < size * self.replication:
+                    raise APIError(507, "HDFS_STORAGE_FULL", "HDFS has insufficient space for this snapshot.")
                 self.dfs("-mkdir", "-p", str(Path(remote).parent))
                 staging = remote + ".building"
                 self.dfs("-put", out, staging)
                 self.dfs("-mv", staging, remote)
                 shutil.rmtree(out / "graph")
             out.rename(folder)
-        return folder
+        return folder, size
 
-    def discard_candidate(self, name, version):
-        # Only server-issued, unpublished UUIDs recorded in the catalog are passed here.
+    def discard_candidate(self, name, version, keep_log=True):
+        # Only server-issued UUIDs recorded in the catalog are passed here.
         if not re.fullmatch("v_[0-9a-f]{32}", version):
             raise ValueError("Invalid candidate ID")
         folder, remote = self.location(name, version)
         if not self.local:
             self.dfs("-rm", "-r", "-f", "-skipTrash", remote + ".building", remote)
-        if (folder / "mpi.log").is_file():
+        if keep_log and (folder / "mpi.log").is_file():
             (folder / "mpi.log").replace(folder.parent / (version + ".failed.log"))
         for stage in [folder, *folder.parent.glob(".build-" + version + "-*")]:
             if stage.is_dir():
@@ -215,7 +247,7 @@ class Storage:
         except (ValueError, KeyError, TypeError, OSError):
             raise APIError(422, "INVALID_SNAPSHOT", "Invalid PSParQL snapshot manifest")
 
-    def encode(self, src, work, out):
+    def encode(self, src, work, out, uploaded=False):
         def inventory():
             paths = [src] if src.is_file() else sorted(p for p in src.rglob("*") if p.is_file()
                 and not any(q.startswith((".", "_")) for q in p.relative_to(src).parts))
@@ -252,7 +284,7 @@ class Storage:
                 return i
 
             for scope, path in enumerate(files):
-                if self.local and not beneath(path.resolve(), self.imports):
+                if self.local and not uploaded and not beneath(path.resolve(), self.imports):
                     raise APIError(400, "INVALID_SOURCE", "Input member is outside the import directory")
                 before = path.stat()
                 def scoped(t):
@@ -266,6 +298,7 @@ class Storage:
                             s, p, o = line.decode("utf-8").rstrip("\n").split("\t")
                             batch.append((intern(0, scoped(s)), intern(0, scoped(o)), intern(1, p)))
                             if len(batch) == 8192:
+                                self.disk_space()
                                 edges.executemany("INSERT OR IGNORE INTO edges VALUES(?,?,?)", batch)
                                 batch.clear()
                         edges.executemany("INSERT OR IGNORE INTO edges VALUES(?,?,?)", batch)
@@ -296,6 +329,7 @@ class Storage:
                         if not piece:
                             break
                         if stream.tell() >= 64 * 1024 * 1024:
+                            self.disk_space()
                             stream.close()
                             index += 1
                             stream = (graph / f"part-{index:05d}.adj").open("wb")

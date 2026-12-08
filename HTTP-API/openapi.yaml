@@ -1,10 +1,139 @@
 openapi: 3.1.1
 info:
   title: PSParQL HTTP API
-  version: 3.0.0
+  version: 3.1.0
   description: 加载不可变数据库版本，同步执行 SELECT 并返回投影行，也可显式只取计数。
 
 paths:
+  /resources/:
+    get:
+      operationId: listWorkspaceResources
+      summary: List allowed MPI hosts, database status, resident slots and storage
+      responses:
+        '200':
+          description: Database entries are ordered by least recent query.
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/Resources' } }
+  /uploads/:
+    post:
+      operationId: stageNTriples
+      summary: Stage one uncompressed N-Triples file
+      description: Send the raw file with Content-Length. Unclaimed uploads expire after one hour.
+      requestBody:
+        required: true
+        content:
+          application/octet-stream: { schema: { type: string, format: binary } }
+      responses:
+        '201':
+          description: Pass the returned upload_id to POST /load_db/.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [upload_id, bytes]
+                properties:
+                  upload_id: { type: string, pattern: '^up_[0-9a-f]{32}$' }
+                  bytes: { type: integer, minimum: 1 }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '408': { $ref: '#/components/responses/ExecutionError' }
+        '411': { $ref: '#/components/responses/BadRequest' }
+        '413': { $ref: '#/components/responses/ExecutionError' }
+        '415': { $ref: '#/components/responses/BadRequest' }
+        '507': { $ref: '#/components/responses/ExecutionError' }
+  /configure/:
+    post:
+      operationId: configureResidentDatabase
+      summary: Apply a node layout or resume a paused database
+      description: The job reuses the active snapshot. Omit execution to resume the saved configuration.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [database, version]
+              properties:
+                database: { $ref: '#/components/schemas/Identifier' }
+                version: { $ref: '#/components/schemas/Identifier' }
+                execution: { $ref: '#/components/schemas/ExecutionRequest' }
+      responses:
+        '202':
+          description: Follow Location or the load_id to monitor the job.
+          headers:
+            Location: { $ref: '#/components/headers/JobLocation' }
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/LoadJob' } }
+        '200':
+          description: A previously submitted job has reached its terminal state.
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/LoadJob' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/ExecutionError' }
+  /pause/:
+    post:
+      operationId: pauseResidentDatabase
+      summary: Stop the idle MPI session while retaining its published snapshot
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: '#/components/schemas/GraphVersion' } }
+      responses:
+        '200':
+          description: The MPI session is paused.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GraphAction' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /remove_graph/:
+    post:
+      operationId: removeIdleGraph
+      summary: Retire generated snapshots of an idle, unpinned database
+      description: Use the displayed version and last_used value to reject stale removal requests. Source files and historical query results are retained.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/GraphVersion'
+                - required: [last_used]
+                  properties:
+                    last_used: { type: [number, 'null'] }
+      responses:
+        '202':
+          description: The graph was detached and its generated snapshots are queued for cleanup.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GraphAction' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /history/:
+    get:
+      operationId: getSharedQueryHistory
+      summary: Retrieve up to 20 recent completed queries across all users
+      responses:
+        '200':
+          description: Newest completions first. Retrieve result rows through GET /query/ with the query_id.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [limit, queries]
+                properties:
+                  limit: { const: 20 }
+                  queries:
+                    type: array
+                    maxItems: 20
+                    items: { $ref: '#/components/schemas/HistoryEntry' }
+
   /load_db/:
     post:
       operationId: loadDatabase
@@ -190,23 +319,113 @@ components:
   schemas:
     Identifier: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$' }
     VariableName: { type: string, pattern: '^\?.+$', description: 带问号前缀的投影变量名或别名 }
+    ExecutionRequest:
+      type: object
+      additionalProperties: false
+      required: [nodes, threads_per_node]
+      properties:
+        nodes: { type: integer, minimum: 1, maximum: 12 }
+        threads_per_node: { type: integer, minimum: 1 }
+        overrides: { type: object, additionalProperties: { type: integer, minimum: 1 } }
+    ExecutionReport:
+      type: object
+      required: [nodes, ranks, placement]
+      properties:
+        nodes: { type: integer, minimum: 1 }
+        ranks: { type: integer, minimum: 1 }
+        placement:
+          type: array
+          items:
+            type: object
+            required: [host, threads]
+            properties:
+              host: { type: string }
+              threads: { type: integer, minimum: 1 }
+    GraphVersion:
+      type: object
+      required: [database, version]
+      properties:
+        database: { $ref: '#/components/schemas/Identifier' }
+        version: { $ref: '#/components/schemas/Identifier' }
+    GraphAction:
+      type: object
+      required: [database, status]
+      properties:
+        database: { $ref: '#/components/schemas/Identifier' }
+        status: { enum: [paused, removing] }
+    Resources:
+      type: object
+      required: [cluster, storage, upload_limit_bytes, databases, resident]
+      properties:
+        cluster:
+          type: object
+          required: [hosts, max_nodes, max_threads_per_node, default_nodes, default_threads_per_node]
+          properties:
+            hosts: { type: array, maxItems: 12, items: { type: string } }
+            max_nodes: { type: integer, minimum: 0, maximum: 12 }
+            max_threads_per_node: { type: integer, minimum: 1 }
+            default_nodes: { type: integer, minimum: 0, maximum: 12 }
+            default_threads_per_node: { type: integer, minimum: 1 }
+        storage:
+          type: object
+          required: [used_bytes, limit_bytes, unmeasured_snapshots, pending_cleanup, free_staging_bytes]
+          additionalProperties: { type: integer, minimum: 0 }
+        upload_limit_bytes: { type: integer, minimum: 1 }
+        resident:
+          type: object
+          required: [used, limit]
+          additionalProperties: { type: integer, minimum: 0 }
+        databases:
+          type: array
+          items:
+            type: object
+            required: [database, active_version, status, last_load_id, last_used, size_bytes, pinned, removable, can_pause, load]
+            properties:
+              database: { $ref: '#/components/schemas/Identifier' }
+              active_version: { type: [string, 'null'] }
+              status: { type: string }
+              last_load_id: { $ref: '#/components/schemas/Identifier' }
+              last_used: { type: [number, 'null'] }
+              size_bytes: { type: [integer, 'null'] }
+              pinned: { type: boolean }
+              removable: { type: boolean }
+              can_pause: { type: boolean }
+              load: { type: object }
+              execution: { $ref: '#/components/schemas/ExecutionReport' }
+    HistoryEntry:
+      type: object
+      required: [query_id, database, version, completed_at, status]
+      properties:
+        query_id: { $ref: '#/components/schemas/Identifier' }
+        database: { $ref: '#/components/schemas/Identifier' }
+        version: { $ref: '#/components/schemas/Identifier' }
+        label: { type: [string, 'null'] }
+        completed_at: { type: number, description: Unix timestamp in seconds }
+        status: { enum: [succeeded, failed] }
+        match_count: { type: string }
+        error: { $ref: '#/components/schemas/Error' }
+        execution: { $ref: '#/components/schemas/ExecutionReport' }
     LoadRequest:
       type: object
       additionalProperties: false
       required: [database, source]
       properties:
         database: { $ref: '#/components/schemas/Identifier' }
+        execution: { $ref: '#/components/schemas/ExecutionRequest' }
         source:
-          type: object
-          additionalProperties: false
-          required: [format, uri]
-          properties:
-            format: { type: string, enum: [ntriples, psparql_snapshot] }
-            uri:
-              type: string
-              format: uri
-              pattern: '^(hdfs|file)://'
-              description: N-Triples 文件、目录或完整快照的 manifest.json。file URI 用于本地文件模式。
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [format, uri]
+              properties:
+                format: { type: string, enum: [ntriples, psparql_snapshot] }
+                uri: { type: string, format: uri, pattern: '^(hdfs|file)://' }
+            - type: object
+              additionalProperties: false
+              required: [format, upload_id]
+              properties:
+                format: { const: ntriples }
+                upload_id: { type: string, pattern: '^up_[0-9a-f]{32}$' }
     QueryRequest:
       type: object
       additionalProperties: false
@@ -215,6 +434,7 @@ components:
         database: { $ref: '#/components/schemas/Identifier' }
         version: { $ref: '#/components/schemas/Identifier', description: 省略时固定接单时的活动版本 }
         sparql: { type: string, minLength: 1, description: 固定谓词的非空连通 SELECT（至多 128 种三元组模式），普通投影支持 DISTINCT、变量别名、LIMIT 和 OFFSET }
+        label: { type: string, minLength: 1, maxLength: 160, description: Display name in shared history }
         result_mode: { type: string, enum: [bindings, count], default: bindings, description: bindings 返回结果行，count 仅返回计数 }
         term_format: { $ref: '#/components/schemas/TermFormat' }
       if: { required: [result_mode], properties: { result_mode: { const: count } } }
@@ -243,6 +463,7 @@ components:
       required: [load_id, database, version, status]
       properties:
         manifest_uri: { type: string, format: uri }
+        execution: { $ref: '#/components/schemas/ExecutionReport' }
         load_id: { $ref: '#/components/schemas/Identifier' }
         database: { $ref: '#/components/schemas/Identifier' }
         version: { $ref: '#/components/schemas/Identifier' }
@@ -259,7 +480,8 @@ components:
         database: { $ref: '#/components/schemas/Identifier' }
         active_version: { type: [string, 'null'], minLength: 1, description: 首次发布前为 null }
         last_load_id: { $ref: '#/components/schemas/Identifier' }
-        status: { type: string, enum: [loading, ready, switching, recovering, failed] }
+        status: { type: string, enum: [loading, ready, switching, recovering, failed, paused, removed] }
+        execution: { $ref: '#/components/schemas/ExecutionReport' }
       if: { properties: { status: { const: ready } } }
       then: { properties: { active_version: { type: string } } }
     Plan:
@@ -291,6 +513,7 @@ components:
             propertyNames: { $ref: '#/components/schemas/VariableName' }
             additionalProperties: { type: [string, 'null'] }
         plan: { $ref: '#/components/schemas/Plan' }
+        execution: { $ref: '#/components/schemas/ExecutionReport' }
         error: { $ref: '#/components/schemas/Error' }
         timing_ms:
           type: object

@@ -158,6 +158,41 @@ inline Result execute(GMatchWorker::GraphPartition &data, const query_domain::Pr
           it == counts.end() ? 0 : it->second};
 }
 
+inline int configured_threads(int fallback) {
+  const char *text = std::getenv("PSPARQL_THREADS_BY_RANK");
+  if (!text) return fallback;
+  int local = 0;
+  for (int rank = 0; rank < _num_workers; ++rank) {
+    if (*text < '0' || *text > '9') return 0;
+    char *end;
+    errno = 0;
+    long n = std::strtol(text, &end, 10);
+    if (errno || n < 1 || n > std::numeric_limits<int>::max()) return 0;
+    if (rank == _my_rank) local = static_cast<int>(n);
+    if (rank == _num_workers - 1) return *end == '\0' ? local : 0;
+    if (*end != ',') return 0;
+    text = end + 1;
+  }
+  return 0;
+}
+
+inline std::string execution_report(int threads) {
+  std::string report = "READY";
+  int enabled = _my_rank == MASTER_RANK && std::getenv("PSPARQL_REPORT_EXECUTION");
+  MPI_Bcast(&enabled, 1, MPI_INT, MASTER_RANK, MPI_COMM_WORLD);
+  if (!enabled) return report;
+  constexpr int width = MPI_MAX_PROCESSOR_NAME + 32;
+  std::array<char, width> host{};
+  int len = 0;
+  MPI_Get_processor_name(host.data(), &len);
+  std::snprintf(host.data() + len, width - len, "=%d", threads);
+  std::vector<char> placement(_my_rank == MASTER_RANK ? _num_workers * width : 0);
+  MPI_Gather(host.data(), width, MPI_CHAR, placement.data(), width, MPI_CHAR, MASTER_RANK, MPI_COMM_WORLD);
+  for (size_t i = 0; i < placement.size(); i += width)
+    report += " " + std::string(placement.data() + i);
+  return report;
+}
+
 inline int serve(const char *exe, const char *data_path, int threads, const char *socket_path) {
   Control control;
   int connected = _my_rank != MASTER_RANK || control.open(socket_path);
@@ -166,8 +201,9 @@ inline int serve(const char *exe, const char *data_path, int threads, const char
     if (_my_rank == MASTER_RANK) std::fprintf(stderr, "Cannot connect to resident controller at %s\n", socket_path);
     return 2;
   }
+  threads = configured_threads(threads);
   Scratch scratch;
-  int ready = !scratch.path().empty() && (_my_rank != MASTER_RANK || dirCheck(data_path) == 0);
+  int ready = threads > 0 && !scratch.path().empty() && (_my_rank != MASTER_RANK || dirCheck(data_path) == 0);
   MPI_Allreduce(MPI_IN_PLACE, &ready, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
   if (!ready) {
     if (_my_rank == MASTER_RANK) control.reply("ERROR LOAD_FAILED");
@@ -198,7 +234,8 @@ inline int serve(const char *exe, const char *data_path, int threads, const char
                    total[0], loader.partition_passes, total[1], _num_workers, static_cast<long>(getpid()));
   }
   worker_barrier();
-  bool running = _my_rank != MASTER_RANK || control.reply("READY");
+  const auto report = execution_report(threads);
+  bool running = _my_rank != MASTER_RANK || control.reply(report);
   for (;;) {
     // Pattern count, projection width (-1 for QUERY), DISTINCT, LIMIT, emit.
     std::array<int, 5> header{{0, -1, 0, 0, 0}};

@@ -94,8 +94,10 @@ def load_profiles(parser):
 
 
 class Engine:
-    def __init__(self, graph, log):
+    def __init__(self, graph, log, layout=None):
         self.graph, self.log = graph, log
+        self.layout = layout
+        self.execution = None
         self.proc = self.sock = self.reader = None
         self.cancel = threading.Event()
         self.serial = threading.Lock()
@@ -104,19 +106,29 @@ class Engine:
         return self.proc is not None and self.proc.poll() is None and not self.cancel.is_set()
 
     def start(self):
-        launch = [os.environ.get("PSPARQL_MPIEXEC", "mpiexec")]
-        if os.environ.get("PSPARQL_HOSTS"):
-            launch += ["-f", os.environ["PSPARQL_HOSTS"]]
+        with tempfile.TemporaryDirectory(prefix="psparql-ipc-", dir="/tmp") as tmp:
+            self.launch(Path(tmp))
+
+    def launch(self, tmp):
+        launch = [os.environ.get("PSPARQL_MPIEXEC", "mpiexec"), "-genv", "PSPARQL_REPORT_EXECUTION", "1"]
+        hosts = os.environ.get("PSPARQL_HOSTS")
+        ranks, threads = os.environ["PSPARQL_RANKS"], os.environ["PSPARQL_THREADS"]
+        if self.layout is not None:
+            hosts = tmp / "hosts"
+            hosts.write_text("".join(item["host"] + "\n" for item in self.layout))
+            ranks = str(len(self.layout))
+            thread_list = ",".join(str(item["threads"]) for item in self.layout)
+            launch += ["-ppn", "1", "-genv", "PSPARQL_THREADS_BY_RANK", thread_list]
+        if hosts:
+            launch += ["-f", str(hosts)]
         if os.environ.get("PSPARQL_FS") == "hdfs":
             for variable in ("PSPARQL_HDFS_URI", "HADOOP_HOME", "HADOOP_CONF_DIR", "JAVA_HOME",
                              "MPICH_HOME", "CLASSPATH", "LD_LIBRARY_PATH", "LIBHDFS_OPTS"):
                 if variable in os.environ:
                     launch += ["-genv", variable, os.environ[variable]]
-        launch += ["-n", os.environ["PSPARQL_RANKS"], "-wdir", "/tmp", os.environ["PSPARQL_RUNNER"], "--serve",
-                   self.graph, os.environ["PSPARQL_THREADS"]]
-        with tempfile.TemporaryDirectory(prefix="psparql-ipc-", dir="/tmp") as tmp, socket.socket(
-                socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-            path = str(Path(tmp) / "engine.sock")
+        launch += ["-n", ranks, "-wdir", "/tmp", os.environ["PSPARQL_RUNNER"], "--serve", self.graph, threads]
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            path = str(tmp / "engine.sock")
             listener.bind(path)
             listener.listen(1)
             listener.settimeout(0.3)
@@ -138,12 +150,29 @@ class Engine:
                     raise OSError("rank 0 did not connect")
                 self.sock.settimeout(max(0.1, deadline - time.monotonic()))
                 self.reader = self.sock.makefile("rb")
-                if self.reader.readline(1024).strip() != b"READY":
-                    raise OSError("missing MPI ready acknowledgement")
+                self.confirm_execution(self.reader.readline(65536), int(ranks))
                 self.sock.settimeout(None)
             except OSError as exc:
                 self.close(force=True)
                 raise APIError(503, "ENGINE_UNAVAILABLE", f"MPI load failed ({exc}). See {self.log}") from exc
+
+    def confirm_execution(self, report, ranks):
+        if report == b"READY\n" and self.layout is None:
+            return  # An older custom runner can still use the original launch configuration.
+        if not report.startswith(b"READY ") or not report.endswith(b"\n"):
+            raise OSError("missing MPI ready acknowledgement")
+        try:
+            layout = [{"host": host, "threads": int(threads)} for host, threads in
+                      (item.rsplit("=", 1) for item in report[6:].decode("ascii").split())]
+        except (UnicodeError, ValueError) as exc:
+            raise OSError("invalid MPI execution report") from exc
+        if len(layout) != ranks or any(item["threads"] < 1 for item in layout):
+            raise OSError("unexpected MPI rank or thread count")
+        nodes = len({item["host"] for item in layout})
+        if self.layout is not None:
+            if nodes != ranks or [item["threads"] for item in layout] != [item["threads"] for item in self.layout]:
+                raise OSError("MPI did not apply the requested node and thread layout")
+        self.execution = {"nodes": nodes, "ranks": ranks, "placement": layout}
 
     def execute(self, triples, key, selection=None, consume=None):
         """Read one complete native response while the caller holds serial."""
